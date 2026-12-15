@@ -35,6 +35,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -103,6 +104,7 @@ API = "https://api.github.com"
 CHECK_RUNS_PER_PAGE = 100
 # A connection which stops answering is an error after this many seconds, not an endless wait
 TIMEOUT = 60
+REQUEST_ATTEMPTS = 4
 
 
 def sh(*cmd):
@@ -125,15 +127,34 @@ def api(path, raw=False):
     """GET of the API of GitHub. The logs are a redirection to a storage which refuses the token."""
     request = urllib.request.Request(
         API + path, headers={"Authorization": "Bearer " + token(), "Accept": "application/vnd.github+json"})
-    try:
-        with urllib.request.build_opener(NoRedirect).open(request, timeout=TIMEOUT) as response:
-            data = response.read()
-    except urllib.error.HTTPError as error:
-        if error.code not in (301, 302, 307) or not error.headers.get("Location"):
-            raise
-        with urllib.request.urlopen(error.headers["Location"], timeout=TIMEOUT) as response:
-            data = response.read()
-    return data.decode(errors="replace") if raw else json.loads(data)
+    for attempt in range(REQUEST_ATTEMPTS):
+        try:
+            try:
+                with urllib.request.build_opener(NoRedirect).open(request, timeout=TIMEOUT) as response:
+                    data = response.read()
+            except urllib.error.HTTPError as error:
+                if error.code not in (301, 302, 307) or not error.headers.get("Location"):
+                    raise
+                location = error.headers["Location"]
+                error.close()
+                with urllib.request.urlopen(location, timeout=TIMEOUT) as response:
+                    data = response.read()
+            return data.decode(errors="replace") if raw else json.loads(data)
+        except (urllib.error.URLError, TimeoutError) as error:
+            # Both the API and the log storage can return transient 5xx errors.
+            # Start again at the API so a retried download gets a fresh signed URL.
+            if isinstance(error, urllib.error.HTTPError):
+                error.close()
+                if error.code not in (500, 502, 503, 504):
+                    raise
+                reason = f"HTTP {error.code}"
+            else:
+                reason = type(error).__name__
+            if attempt + 1 == REQUEST_ATTEMPTS:
+                raise
+            delay = 2 ** (attempt + 1)
+            print(f"{path}: {reason}; retrying in {delay}s", file=sys.stderr)
+            time.sleep(delay)
 
 
 def run_jobs(repo, run):
@@ -537,4 +558,5 @@ The same tests in the different environments:
             f.write(f"changed={'true' if changed else 'false'}\n")
 
 
-main()
+if __name__ == "__main__":
+    main()
