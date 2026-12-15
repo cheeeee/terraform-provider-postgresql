@@ -1,20 +1,26 @@
 package postgresql
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"log"
 	"strings"
+	"time"
 
+	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 )
 
 func resourcePostgreSQLReplicationSlot() *schema.Resource {
 	return &schema.Resource{
-		Create: PGResourceFunc(resourcePostgreSQLReplicationSlotCreate),
-		Read:   PGResourceFunc(resourcePostgreSQLReplicationSlotRead),
-		Delete: PGResourceFunc(resourcePostgreSQLReplicationSlotDelete),
-		Exists: PGResourceExistsFunc(resourcePostgreSQLReplicationSlotExists),
+		Create:        PGResourceFunc(resourcePostgreSQLReplicationSlotCreate),
+		Read:          PGResourceFunc(resourcePostgreSQLReplicationSlotRead),
+		DeleteContext: resourcePostgreSQLReplicationSlotDelete,
+		Exists:        PGResourceExistsFunc(resourcePostgreSQLReplicationSlotExists),
+		Timeouts: &schema.ResourceTimeout{
+			Delete: schema.DefaultTimeout(time.Minute),
+		},
 		Importer: &schema.ResourceImporter{
 			StateContext: schema.ImportStatePassthroughContext,
 		},
@@ -183,25 +189,55 @@ func resourcePostgreSQLReplicationSlotReadImpl(db *DBConnection, d *schema.Resou
 	return nil
 }
 
-func resourcePostgreSQLReplicationSlotDelete(db *DBConnection, d *schema.ResourceData) error {
-
-	replicationSlotName := d.Get("name").(string)
-	database := getDatabaseForReplicationSlot(d, db.client.databaseName)
-
-	// NB: we use initConnection instead of startTransaction so that replication slots can be managed on replica servers too, for cascading replication
-	dbc, err := initConnection(db.client, database)
+func resourcePostgreSQLReplicationSlotDelete(ctx context.Context, data *schema.ResourceData, meta any) diag.Diagnostics {
+	client := meta.(*Client)
+	database, name, err := getDBReplicationSlotName(data, client)
 	if err != nil {
-		return err
+		return diag.FromErr(err)
+	}
+	db, err := initConnection(client, database)
+	if err != nil {
+		return diag.FromErr(err)
+	}
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return diag.FromErr(err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	const slot = ` FROM pg_catalog.pg_replication_slots
+		WHERE slot_name = $1 AND database = current_database() AND slot_type = 'logical'`
+	err = waitForInactiveSlot(ctx, func() (bool, error) {
+		var active bool
+		err := conn.QueryRowContext(ctx, "SELECT active"+slot, name).Scan(&active)
+		return active, err
+	})
+	switch err {
+	case sql.ErrNoRows:
+	case nil:
+		if _, err := conn.ExecContext(ctx, "SELECT pg_catalog.pg_drop_replication_slot(slot_name)"+slot, name); err != nil {
+			return diag.FromErr(err)
+		}
+	default:
+		return diag.Errorf("waiting for replication slot %q in %q to become inactive: %s", name, database, err)
 	}
 
-	sql := "SELECT pg_drop_replication_slot($1)"
-	if _, err := dbc.Exec(sql, replicationSlotName); err != nil {
-		return err
-	}
-
-	d.SetId("")
-
+	data.SetId("")
 	return nil
+}
+
+func waitForInactiveSlot(ctx context.Context, active func() (bool, error)) error {
+	for {
+		busy, err := active()
+		if err != nil || !busy {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
 }
 
 func getDatabaseForReplicationSlot(d *schema.ResourceData, databaseName string) string {
