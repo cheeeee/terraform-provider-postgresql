@@ -48,6 +48,9 @@ jobs:
       - name: shellcheck
         run: git ls-files '*.sh' | xargs shellcheck --severity=warning
 
+      - name: Python tests
+        run: python3 -m unittest discover -s scripts -p '*_test.py'
+
   # go.mod and go.sum say what the code uses, no more and no less.
   modules:
     runs-on: ubuntu-latest
