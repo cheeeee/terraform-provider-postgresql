@@ -11,6 +11,29 @@ Creates and manages a replication slot on a PostgreSQL server.
 The ``postgresql_replication_slot`` resource creates and manages a replication slot on a PostgreSQL
 server.
 
+## Deletion
+
+With `create_slot = false`, dropping a subscription leaves the slot on the publisher.
+The publisher can still be releasing the slot when Terraform starts deleting it. Reference
+the slot in the subscription (`slot_name = postgresql_replication_slot.my_slot.name`) so
+Terraform destroys the subscription first.
+
+The provider checks `pg_replication_slots` until the slot is inactive, then calls
+`pg_drop_replication_slot` once. It does not disconnect consumers or retry a failed drop.
+If a consumer reconnects between the check and the drop, PostgreSQL can still return
+`55006` (object in use). Stop the consumer before running Terraform again.
+
+The default delete timeout is one minute. To change it, add a `timeouts` block to the slot:
+
+```hcl
+timeouts {
+  delete = "2m"
+}
+```
+
+Only the catalog checks repeat. Unlike the replication protocol's `DROP_REPLICATION_SLOT ... WAIT`,
+these checks cannot leave a pending drop on the publisher if the provider disconnects while waiting.
+They use the ordinary SQL connection and require no permission to signal other sessions.
 
 ## Usage
 
