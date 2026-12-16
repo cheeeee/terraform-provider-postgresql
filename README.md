@@ -55,10 +55,10 @@ Updated by the `matrix` job of the [test workflow](.github/workflows/test.yml), 
 | Security labels | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Data sources | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | End-to-end plan checks | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Upgrade from the released versions | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ \* |
+| Upgrade from the released versions | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Parameters tested (database / role) | 167 / 164 | 178 / 175 | 190 / 187 | 192 / 189 | 197 / 194 | 201 / 198 | 209 / 206 | 214 / 211 |
 
-"Upgrade from the released versions": a configuration with a resource of every type is applied with `cheeeee/postgresql` v1.28.0 and `cyrilgdn/postgresql` v1.27.0, then the plan of this version must be empty. \* On PostgreSQL 19rc1 only the other one is tested: the released `cyrilgdn/postgresql` cannot read the version of this server.
+"Upgrade from the released versions": a configuration with a resource of every type is applied with `cheeeee/postgresql` v1.28.0 and `cyrilgdn/postgresql` v1.27.0, then the plan of this version must be empty.
 
 The same tests in the different environments:
 
