@@ -147,7 +147,7 @@ func resourcePostgreSQLGrantRead(db *DBConnection, d *schema.ResourceData) error
 	}
 	d.SetId(generateGrantID(d))
 
-	txn, err := startTransaction(db.client, d.Get("database").(string))
+	txn, err := startTransaction(db.client, grantConnectionDatabase(d))
 	if err != nil {
 		return err
 	}
@@ -211,7 +211,7 @@ func resourcePostgreSQLGrantCreateOrUpdate(db *DBConnection, d *schema.ResourceD
 
 	database := d.Get("database").(string)
 
-	txn, err := startTransaction(db.client, database)
+	txn, err := startTransaction(db.client, grantConnectionDatabase(d))
 	if err != nil {
 		return err
 	}
@@ -254,7 +254,7 @@ func resourcePostgreSQLGrantCreateOrUpdate(db *DBConnection, d *schema.ResourceD
 
 	d.SetId(generateGrantID(d))
 
-	txn, err = startTransaction(db.client, database)
+	txn, err = startTransaction(db.client, grantConnectionDatabase(d))
 	if err != nil {
 		return err
 	}
@@ -269,7 +269,7 @@ func resourcePostgreSQLGrantDelete(db *DBConnection, d *schema.ResourceData) err
 	}
 
 	database := d.Get("database").(string)
-	txn, err := startTransaction(db.client, database)
+	txn, err := startTransaction(db.client, grantConnectionDatabase(d))
 	if err != nil {
 		return err
 	}
@@ -1118,6 +1118,20 @@ FROM pg_largeobject_metadata
 JOIN pg_roles ON pg_roles.oid = pg_largeobject_metadata.lomowner
 WHERE pg_largeobject_metadata.oid::text = ANY($1)`
 		args = []any{names}
+	case "foreign_data_wrapper":
+		query = `
+SELECT DISTINCT pg_roles.rolname
+FROM pg_foreign_data_wrapper
+JOIN pg_roles ON pg_roles.oid = pg_foreign_data_wrapper.fdwowner
+WHERE pg_foreign_data_wrapper.fdwname = ANY($1)`
+		args = []any{names}
+	case "foreign_server":
+		query = `
+SELECT DISTINCT pg_roles.rolname
+FROM pg_foreign_server
+JOIN pg_roles ON pg_roles.oid = pg_foreign_server.srvowner
+WHERE pg_foreign_server.srvname = ANY($1)`
+		args = []any{names}
 	default:
 		// Parameters are owned by the bootstrap superuser: there is nothing to grant.
 		return []string{}, nil
@@ -1209,6 +1223,20 @@ WHERE nspname = $1 AND proname = $2`
 	return owners, nil
 }
 
+// grantConnectionDatabase returns the database which the grant connects to. The privileges of a database are in
+// the shared catalog pg_database and are changed from the database of the provider: a user who is not a superuser,
+// nor the owner, nor granted CONNECT itself, cannot connect to the database any more once a grant revokes CONNECT
+// from PUBLIC. (The advisory locks, which belong to a database, are then taken in the database of the provider:
+// the grants of a database are still serialized with each other, but not with the ones made by a provider
+// configuration connected to another database.) The objects of the other object types are
+// looked for in the database of the grant.
+func grantConnectionDatabase(d *schema.ResourceData) string {
+	if d.Get("object_type").(string) == "database" {
+		return ""
+	}
+	return d.Get("database").(string)
+}
+
 func checkRoleDBSchemaExists(db *DBConnection, d *schema.ResourceData) (bool, error) {
 	// Check the database exists
 	database := d.Get("database").(string)
@@ -1221,7 +1249,7 @@ func checkRoleDBSchemaExists(db *DBConnection, d *schema.ResourceData) (bool, er
 		return false, nil
 	}
 
-	txn, err := startTransaction(db.client, database)
+	txn, err := startTransaction(db.client, grantConnectionDatabase(d))
 	if err != nil {
 		return false, err
 	}
@@ -1285,12 +1313,23 @@ func getRolesToGrant(txn *sql.Tx, d *schema.ResourceData) ([]string, error) {
 
 	schemaName := d.Get("schema").(string)
 
-	if objectType == "language" || objectType == "large_object" || objectType == "tablespace" {
-		return getNamedObjectsOwners(txn, objectType, schemaName, d.Get("objects").(*schema.Set))
+	// The privileges of the objects which are not in a schema can only be changed by their owner too: without
+	// its membership, PostgreSQL does not fail but only warns that no privileges were granted or revoked.
+	if objectType == "database" {
+		// (not resolved: pg_database_owner, as the owner of a database, would be resolved to itself)
+		owner, err := getDatabaseOwner(txn, d.Get("database").(string))
+		if err != nil {
+			return nil, err
+		}
+		return []string{owner}, nil
 	}
-
 	if sliceContainsStr(objectTypesWithoutSchema, objectType) {
-		return owners, nil
+		var err error
+		owners, err = getNamedObjectsOwners(txn, objectType, schemaName, d.Get("objects").(*schema.Set))
+		if err != nil {
+			return nil, err
+		}
+		return resolveOwners(txn, owners)
 	}
 
 	if objectType != "schema" {

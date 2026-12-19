@@ -2947,6 +2947,215 @@ resource "postgresql_grant" "test" {
 	}
 }
 
+// TestAccPostgresqlGrantDatabaseOfAnotherOwner grants and revokes the privileges of a database which belongs to a
+// role which is neither the connected user nor a superuser (cyrilgdn/terraform-provider-postgresql#681). A user
+// who is not a superuser has to be made a member of the owner by the provider: otherwise PostgreSQL only warns
+// that no privileges were granted or revoked, and the apply succeeds without any change. The revoke from PUBLIC is
+// checked with the effective privileges: the ACL of a database which was never granted is empty too. Such a user
+// cannot connect to the database any more once PUBLIC loses CONNECT: the grants (and their read and deletion) are
+// made from the database of the provider.
+func TestAccPostgresqlGrantDatabaseOfAnotherOwner(t *testing.T) {
+	skipIfNotAcc(t)
+
+	dsn := testPostgresDSN(t)
+	dbExecute(t, dsn, "CREATE ROLE test_dbown_owner NOLOGIN")
+	dbExecute(t, dsn, fmt.Sprintf("CREATE ROLE test_dbown_grantee LOGIN PASSWORD '%s'", testRolePassword))
+	// The connected user is a member of the owner only to create the database for it
+	dbExecute(t, dsn, "GRANT test_dbown_owner TO CURRENT_USER")
+	dbExecute(t, dsn, "CREATE DATABASE test_dbown_db OWNER test_dbown_owner")
+	dbExecute(t, dsn, "REVOKE test_dbown_owner FROM CURRENT_USER")
+	defer func() {
+		dbExecute(t, dsn, "GRANT test_dbown_owner TO CURRENT_USER")
+		dbExecute(t, dsn, "DROP DATABASE IF EXISTS test_dbown_db")
+		dbExecute(t, dsn, "DROP ROLE IF EXISTS test_dbown_grantee")
+		dbExecute(t, dsn, "DROP ROLE IF EXISTS test_dbown_owner")
+	}()
+
+	tfConfig := func(privileges string) string {
+		return fmt.Sprintf(`
+resource "postgresql_grant" "public" {
+  database    = "test_dbown_db"
+  role        = "public"
+  object_type = "database"
+  privileges  = []
+}
+
+resource "postgresql_grant" "test" {
+  database    = "test_dbown_db"
+  role        = "test_dbown_grantee"
+  object_type = "database"
+  privileges  = %s
+}
+`, privileges)
+	}
+
+	acl := `SELECT coalesce(array_agg(pg_get_userbyid(p.grantor) || ':' || p.privilege_type), '{}')
+FROM pg_database d, aclexplode(d.datacl) p
+WHERE d.datname = 'test_dbown_db' AND p.grantee = 'test_dbown_grantee'::regrole`
+	effective := `SELECT ARRAY(
+	SELECT r || ':' || p
+	FROM unnest(ARRAY['public', 'test_dbown_grantee']) AS r, unnest(ARRAY['CONNECT', 'CREATE', 'TEMPORARY']) AS p
+	WHERE has_database_privilege(r::name, 'test_dbown_db', p)
+)`
+	// The connected user is only made a member of the owner during the changes: its membership after them is the
+	// one before them. It has none, unless another role made it a member (from PostgreSQL 16, the REVOKE above only
+	// revokes the grants made by the connected user, such as the one of createrole_self_grant): withRolesGranted
+	// keeps such a membership.
+	ownerMembership := func() (bool, error) {
+		db, err := sql.Open("postgres", dsn)
+		if err != nil {
+			return false, err
+		}
+		defer closeDB(t, db)
+		return isMemberOfRole(db, "test_dbown_owner", getTestConfig(t).Username)
+	}
+	wasMember, err := ownerMembership()
+	if err != nil {
+		t.Fatalf("could not read the membership of the connected user in the owner: %v", err)
+	}
+	sameMembership := func(*terraform.State) error {
+		member, err := ownerMembership()
+		if err != nil {
+			return err
+		}
+		if member != wasMember {
+			return fmt.Errorf("the connected user is a member of the owner of the database: %v, it was %v before the changes", member, wasMember)
+		}
+		return nil
+	}
+
+	resource.Test(t, resource.TestCase{
+		PreCheck: func() {
+			testAccPreCheck(t)
+			testCheckCompatibleVersion(t, featurePrivileges)
+		},
+		Providers: testAccProviders,
+		Steps: []resource.TestStep{
+			{
+				Config: tfConfig(`["CONNECT", "CREATE"]`),
+				Check: resource.ComposeTestCheckFunc(
+					testCheckGrantors(t, acl, []string{"test_dbown_owner:CONNECT", "test_dbown_owner:CREATE"}),
+					testCheckGrantors(t, effective, []string{"test_dbown_grantee:CONNECT", "test_dbown_grantee:CREATE"}),
+					sameMembership,
+				),
+			},
+			{
+				// reduction of the privileges: revoked, then granted again
+				Config: tfConfig(`["CONNECT"]`),
+				Check: resource.ComposeTestCheckFunc(
+					testCheckGrantors(t, acl, []string{"test_dbown_owner:CONNECT"}),
+					testCheckGrantors(t, effective, []string{"test_dbown_grantee:CONNECT"}),
+					sameMembership,
+				),
+			},
+			{
+				Config:  tfConfig(`["CONNECT"]`),
+				Destroy: true,
+				Check: resource.ComposeTestCheckFunc(
+					testCheckGrantors(t, acl, []string{}),
+					testCheckGrantors(t, effective, []string{}),
+					sameMembership,
+				),
+			},
+		},
+	})
+}
+
+// TestGrantConnectionDatabase checks the database which a grant connects to: the one of the provider for the
+// privileges of a database, which are in a shared catalog (the connected user may not be allowed to connect to the
+// database of the grant), the one of the grant for the other object types.
+func TestGrantConnectionDatabase(t *testing.T) {
+	for _, objectType := range allowedObjectTypes {
+		d := schema.TestResourceDataRaw(t, resourcePostgreSQLGrant().Schema, map[string]any{
+			"database":    "test_db",
+			"role":        "test_role",
+			"object_type": objectType,
+			"privileges":  []any{"USAGE"},
+		})
+		want := "test_db"
+		if objectType == "database" {
+			want = ""
+		}
+		if got := grantConnectionDatabase(d); got != want {
+			t.Errorf("grantConnectionDatabase(object_type = %s) = %q, want %q", objectType, got, want)
+		}
+	}
+}
+
+// TestAccPostgresqlGrantForeignObjectsOfAnotherOwner grants privileges on a foreign server which belongs to another
+// role, and on its foreign data wrapper. Only a superuser can create a foreign data wrapper, so the test only runs
+// as one: it checks the lookup of the owners in the catalogs, and that the privileges are granted in the name of the
+// owner and revoked. The path of a user who is not a superuser, which is made a member of these owners, is checked
+// by TestGetRolesToGrantWithoutSchema.
+func TestAccPostgresqlGrantForeignObjectsOfAnotherOwner(t *testing.T) {
+	skipIfNotAcc(t)
+	skipIfNotSuperuser(t)
+
+	dsn := testPostgresDSN(t)
+	dbExecute(t, dsn, "CREATE FOREIGN DATA WRAPPER test_fown_fdw")
+	dbExecute(t, dsn, "CREATE ROLE test_fown_owner NOLOGIN")
+	dbExecute(t, dsn, "CREATE ROLE test_fown_grantee NOLOGIN")
+	defer func() {
+		dbExecute(t, dsn, "DROP FOREIGN DATA WRAPPER IF EXISTS test_fown_fdw CASCADE")
+		dbExecute(t, dsn, "DROP ROLE IF EXISTS test_fown_grantee")
+		dbExecute(t, dsn, "DROP ROLE IF EXISTS test_fown_owner")
+	}()
+	dbExecute(t, dsn, `
+GRANT USAGE ON FOREIGN DATA WRAPPER test_fown_fdw TO test_fown_owner;
+SET ROLE test_fown_owner;
+CREATE SERVER test_fown_srv FOREIGN DATA WRAPPER test_fown_fdw;
+RESET ROLE;
+`)
+
+	grantors := func(catalog, nameColumn, aclColumn, name string) string {
+		return fmt.Sprintf(`SELECT coalesce(array_agg(pg_get_userbyid(p.grantor) || ':' || p.privilege_type), '{}')
+FROM %s o, aclexplode(o.%s) p
+WHERE o.%s = '%s' AND p.grantee = 'test_fown_grantee'::regrole`, catalog, aclColumn, nameColumn, name)
+	}
+
+	cases := []struct {
+		objectType string
+		object     string
+		acl        string
+		owner      string
+	}{
+		{"foreign_server", "test_fown_srv", grantors("pg_foreign_server", "srvname", "srvacl", "test_fown_srv"), "test_fown_owner"},
+		// (a foreign data wrapper belongs to a superuser, the one connected here)
+		{"foreign_data_wrapper", "test_fown_fdw", grantors("pg_foreign_data_wrapper", "fdwname", "fdwacl", "test_fown_fdw"), getTestConfig(t).Username},
+	}
+	for _, c := range cases {
+		t.Run(c.objectType, func(t *testing.T) {
+			tfConfig := fmt.Sprintf(`
+resource "postgresql_grant" "test" {
+  database    = "postgres"
+  role        = "test_fown_grantee"
+  object_type = "%s"
+  objects     = ["%s"]
+  privileges  = ["USAGE"]
+}
+`, c.objectType, c.object)
+			resource.Test(t, resource.TestCase{
+				PreCheck: func() {
+					testAccPreCheck(t)
+					testCheckCompatibleVersion(t, featurePrivileges)
+				},
+				Providers: testAccProviders,
+				Steps: []resource.TestStep{
+					{
+						Config: tfConfig,
+						Check:  testCheckGrantors(t, c.acl, []string{c.owner + ":USAGE"}),
+					},
+					{
+						Config:  tfConfig,
+						Destroy: true,
+						Check:   testCheckGrantors(t, c.acl, []string{}),
+					},
+				},
+			})
+		})
+	}
+}
+
 // TestAccPostgresqlGrantMaintainBefore17 checks that the privilege MAINTAIN, which tables have since PostgreSQL 17,
 // is refused with a clear error by the older versions (the test is skipped from version 17, where
 // TestAccPostgresqlGrantPrivilegeMatrix grants it).
@@ -3693,6 +3902,170 @@ func TestSoftQueryStringErrors(t *testing.T) {
 			}
 			if tc.wantOK && value != "42" {
 				t.Errorf("softQueryString returned %q, want 42", value)
+			}
+		})
+	}
+}
+
+// ownersDriver is a database/sql driver, and its connector, which answers the queries of the owners of objects with
+// the owners given for the catalog they read (the first one of the query). The catalogs which are read are
+// recorded, followed by the arguments of the query.
+type ownersDriver struct {
+	owners map[string][]string
+	reads  []string
+}
+
+type ownersConn struct{ d *ownersDriver }
+type ownersStmt struct {
+	d     *ownersDriver
+	query string
+}
+type ownersRows struct{ owners []string }
+
+var queriedCatalog = regexp.MustCompile(`FROM\s+(pg_\w+)`)
+
+func (d *ownersDriver) Open(string) (driver.Conn, error)             { return ownersConn{d}, nil }
+func (d *ownersDriver) Connect(context.Context) (driver.Conn, error) { return ownersConn{d}, nil }
+func (d *ownersDriver) Driver() driver.Driver                        { return d }
+func (c ownersConn) Prepare(query string) (driver.Stmt, error)       { return ownersStmt{c.d, query}, nil }
+func (ownersConn) Close() error                                      { return nil }
+func (ownersConn) Begin() (driver.Tx, error)                         { return fakeTx{}, nil }
+func (ownersStmt) Close() error                                      { return nil }
+func (ownersStmt) NumInput() int                                     { return -1 }
+func (s ownersStmt) Exec([]driver.Value) (driver.Result, error) {
+	return nil, fmt.Errorf("unexpected statement %q", s.query)
+}
+func (s ownersStmt) Query(args []driver.Value) (driver.Rows, error) {
+	match := queriedCatalog.FindStringSubmatch(s.query)
+	if match == nil {
+		return nil, fmt.Errorf("unexpected query %q", s.query)
+	}
+	read := match[1]
+	for _, arg := range args {
+		read += fmt.Sprint(" ", arg)
+	}
+	s.d.reads = append(s.d.reads, read)
+	return &ownersRows{owners: s.d.owners[match[1]]}, nil
+}
+func (*ownersRows) Columns() []string { return []string{"rolname"} }
+func (*ownersRows) Close() error      { return nil }
+func (r *ownersRows) Next(dest []driver.Value) error {
+	if len(r.owners) == 0 {
+		return io.EOF
+	}
+	dest[0], r.owners = r.owners[0], r.owners[1:]
+	return nil
+}
+
+// TestGetRolesToGrantWithoutSchema checks the owners which are granted to a user who is not a superuser for the
+// object types which are not in a schema (cyrilgdn/terraform-provider-postgresql#681): without the membership of
+// the owner, PostgreSQL only warns that no privileges were granted or revoked. An object of pg_database_owner is
+// changed by the owner of the database.
+func TestGetRolesToGrantWithoutSchema(t *testing.T) {
+	for name, tc := range map[string]struct {
+		objectType string
+		objects    []any
+		owners     map[string][]string
+		want       []string
+		reads      []string
+		wantErr    bool
+	}{
+		"database": {
+			objectType: "database",
+			owners:     map[string][]string{"pg_database": {"db_owner"}},
+			want:       []string{"db_owner"},
+			reads:      []string{"pg_database test_db"},
+		},
+		"database which does not exist": {
+			objectType: "database",
+			reads:      []string{"pg_database test_db"},
+			wantErr:    true,
+		},
+		"foreign data wrapper": {
+			objectType: "foreign_data_wrapper",
+			objects:    []any{"fdw"},
+			owners:     map[string][]string{"pg_foreign_data_wrapper": {"fdw_owner"}},
+			want:       []string{"fdw_owner"},
+			reads:      []string{`pg_foreign_data_wrapper {"fdw"}`},
+		},
+		"foreign server": {
+			objectType: "foreign_server",
+			objects:    []any{"srv"},
+			owners:     map[string][]string{"pg_foreign_server": {"srv_owner"}},
+			want:       []string{"srv_owner"},
+			reads:      []string{`pg_foreign_server {"srv"}`},
+		},
+		"foreign server of pg_database_owner": {
+			objectType: "foreign_server",
+			objects:    []any{"srv"},
+			owners:     map[string][]string{"pg_foreign_server": {"pg_database_owner"}, "pg_database": {"db_owner"}},
+			want:       []string{"db_owner"},
+			reads:      []string{`pg_foreign_server {"srv"}`, "pg_database"},
+		},
+		"foreign server which does not exist": {
+			objectType: "foreign_server",
+			objects:    []any{"srv"},
+			want:       []string{},
+			reads:      []string{`pg_foreign_server {"srv"}`},
+		},
+		"language": {
+			objectType: "language",
+			objects:    []any{"plpgsql"},
+			owners:     map[string][]string{"pg_language": {"lang_owner"}},
+			want:       []string{"lang_owner"},
+			reads:      []string{`pg_language {"plpgsql"}`},
+		},
+		"large object of pg_database_owner": {
+			objectType: "large_object",
+			objects:    []any{"9001"},
+			owners:     map[string][]string{"pg_largeobject_metadata": {"pg_database_owner"}, "pg_database": {"db_owner"}},
+			want:       []string{"db_owner"},
+			reads:      []string{`pg_largeobject_metadata {"9001"}`, "pg_database"},
+		},
+		"tablespace": {
+			objectType: "tablespace",
+			objects:    []any{"ts"},
+			owners:     map[string][]string{"pg_tablespace": {"ts_owner"}},
+			want:       []string{"ts_owner"},
+			reads:      []string{`pg_tablespace {"ts"}`},
+		},
+		"parameter": {
+			// parameters belong to the bootstrap superuser
+			objectType: "parameter",
+			objects:    []any{"work_mem"},
+			want:       []string{},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			raw := map[string]any{
+				"database":    "test_db",
+				"role":        "test_role",
+				"object_type": tc.objectType,
+				"privileges":  []any{"USAGE"},
+			}
+			if len(tc.objects) > 0 {
+				raw["objects"] = tc.objects
+			}
+			d := schema.TestResourceDataRaw(t, resourcePostgreSQLGrant().Schema, raw)
+
+			drv := &ownersDriver{owners: tc.owners}
+			db := sql.OpenDB(drv)
+			defer func() { _ = db.Close() }()
+			txn, err := db.Begin()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = txn.Rollback() }()
+
+			got, err := getRolesToGrant(txn, d)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("getRolesToGrant error = %v, want error %v", err, tc.wantErr)
+			}
+			if !sameStrings(got, tc.want) {
+				t.Errorf("getRolesToGrant = %v, want %v", got, tc.want)
+			}
+			if fmt.Sprint(drv.reads) != fmt.Sprint(tc.reads) {
+				t.Errorf("catalogs read: %v, want %v", drv.reads, tc.reads)
 			}
 		})
 	}
