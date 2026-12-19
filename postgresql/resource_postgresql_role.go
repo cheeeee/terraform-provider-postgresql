@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"slices"
 	"sort"
 	"strconv"
@@ -163,7 +164,7 @@ func resourcePostgreSQLRole() *schema.Resource {
 			roleIdleInTransactionSessionTimeoutAttr: {
 				Type:         schema.TypeInt,
 				Optional:     true,
-				Description:  "Terminate any session with an open transaction that has been idle for longer than the specified duration in milliseconds",
+				Description:  "Terminate any session with an open transaction that has been idle for longer than the specified duration in milliseconds (0: the role has no setting of its own)",
 				ValidateFunc: validation.IntAtLeast(0),
 			},
 			roleInheritAttr: {
@@ -205,7 +206,7 @@ func resourcePostgreSQLRole() *schema.Resource {
 			roleStatementTimeoutAttr: {
 				Type:         schema.TypeInt,
 				Optional:     true,
-				Description:  "Abort any statement that takes more than the specified number of milliseconds",
+				Description:  "Abort any statement that takes more than the specified number of milliseconds (0: the role has no setting of its own)",
 				ValidateFunc: validation.IntAtLeast(0),
 			},
 			roleAssumeRoleAttr: {
@@ -415,12 +416,10 @@ func resourcePostgreSQLRoleCreate(db *DBConnection, d *schema.ResourceData) erro
 		return err
 	}
 
-	if err = setStatementTimeout(txn, d); err != nil {
-		return err
-	}
-
-	if err = setIdleInTransactionSessionTimeout(txn, d); err != nil {
-		return err
+	for _, setting := range []string{roleStatementTimeoutAttr, roleIdleInTransactionSessionTimeoutAttr} {
+		if err = setRoleTimeout(txn, d, setting); err != nil {
+			return err
+		}
 	}
 
 	if err = setAssumeRole(txn, d); err != nil {
@@ -588,19 +587,13 @@ func resourcePostgreSQLRoleReadImpl(db *DBConnection, d *schema.ResourceData) er
 		return err
 	}
 
-	statementTimeout, err := readStatementTimeout(roleConfig)
-	if err != nil {
-		return err
+	for _, attr := range []string{roleStatementTimeoutAttr, roleIdleInTransactionSessionTimeoutAttr} {
+		timeout, err := readRoleTimeout(roleConfig, attr)
+		if err != nil {
+			return err
+		}
+		d.Set(attr, timeout)
 	}
-
-	d.Set(roleStatementTimeoutAttr, statementTimeout)
-
-	idleInTransactionSessionTimeout, err := readIdleInTransactionSessionTimeout(roleConfig)
-	if err != nil {
-		return err
-	}
-
-	d.Set(roleIdleInTransactionSessionTimeoutAttr, idleInTransactionSessionTimeout)
 
 	d.SetId(roleName)
 
@@ -630,38 +623,237 @@ func readSearchPath(roleConfig pq.StringArray) []string {
 	return nil
 }
 
-// readIdleInTransactionSessionTimeout searches for an idle_in_transaction_session_timeout entry in the rolconfig array.
-// In case no such value is present, it returns nil.
-func readIdleInTransactionSessionTimeout(roleConfig pq.StringArray) (int, error) {
-	for _, v := range roleConfig {
-		config := string(v)
-		if strings.HasPrefix(config, roleIdleInTransactionSessionTimeoutAttr) {
-			var result = strings.Split(strings.TrimPrefix(config, roleIdleInTransactionSessionTimeoutAttr+"="), ", ")
-			res, err := strconv.Atoi(result[0])
+// readRoleTimeout returns, in milliseconds, the setting (statement_timeout or
+// idle_in_transaction_session_timeout) in the rolconfig array, or 0 when the role has
+// no setting of its own. A setting of 0 (set outside of Terraform) is 0 too: see setRoleTimeout.
+func readRoleTimeout(roleConfig pq.StringArray, setting string) (int, error) {
+	for _, config := range roleConfig {
+		// the name of the setting, not a custom one which starts with it (statement_timeout.x)
+		if name, value, found := strings.Cut(config, "="); found && name == setting {
+			ms, err := parseMillisecondsSetting(value)
 			if err != nil {
-				return -1, fmt.Errorf("error reading statement_timeout: %w", err)
+				return 0, fmt.Errorf("error reading %s: %w", setting, err)
 			}
-			return res, nil
+			return ms, nil
 		}
 	}
 	return 0, nil
 }
 
-// readStatementTimeout searches for a statement_timeout entry in the rolconfig array.
-// In case no such value is present, it returns nil.
-func readStatementTimeout(roleConfig pq.StringArray) (int, error) {
-	for _, v := range roleConfig {
-		config := string(v)
-		if strings.HasPrefix(config, roleStatementTimeoutAttr) {
-			var result = strings.Split(strings.TrimPrefix(config, roleStatementTimeoutAttr+"="), ", ")
-			res, err := strconv.Atoi(result[0])
-			if err != nil {
-				return -1, fmt.Errorf("error reading statement_timeout: %w", err)
-			}
-			return res, nil
+type millisecondsUnit struct {
+	name         string
+	milliseconds float64
+}
+
+// millisecondsUnits are the units of a setting in milliseconds, from the largest to the
+// smallest, with their value in milliseconds (time_unit_conversion_table in guc.c).
+var millisecondsUnits = []millisecondsUnit{
+	{"d", 1000 * 60 * 60 * 24},
+	{"h", 1000 * 60 * 60},
+	{"min", 1000 * 60},
+	{"s", 1000},
+	{"ms", 1},
+	{"us", 1.0 / 1000},
+}
+
+// parseMillisecondsSetting returns the value, in milliseconds, of a setting whose unit is the
+// millisecond (statement_timeout, idle_in_transaction_session_timeout) as PostgreSQL stores it
+// in rolconfig: as it was written (30000, 2min, 1.5 s), once it was accepted by parse_int
+// (guc.c) for an integer from 0 to INT_MAX. parse_int reads:
+//   - a number: an integer like strtol(value, &end, 0) (an octal 010 is 8, a hexadecimal
+//     0x10 is 16, a binary 0b10 is 2) or, when the integer is followed by a decimal point or
+//     an exponent, a number like strtod (1.5, 1e3, .5, 0x1.8), with spaces before it;
+//   - an optional unit after it, case sensitive, with spaces before and after it: us, ms, s,
+//     min, h, d. A fractional value is rounded to the next smaller unit (1.0001s is 1000 ms);
+//   - the result is rounded to the nearest integer, ties to even (2.5 is 2, 500us is 0).
+//
+// strtol is the one of a 64-bit Linux server with glibc 2.38 or later (C23 with _GNU_SOURCE,
+// like PostgreSQL): long has 64 bits and 0b10 is binary. An older C library refuses 0b10, so
+// PostgreSQL never stores it there.
+func parseMillisecondsSetting(value string) (int, error) {
+	number, end, overflow := scanCLong(value)
+	if overflow || (end < len(value) && strings.ContainsRune(".eE", rune(value[end]))) {
+		var err error
+		if number, end, err = scanCDouble(value); err != nil {
+			return 0, fmt.Errorf("invalid value %q: %w", value, err)
 		}
 	}
-	return 0, nil
+	if end == 0 {
+		return 0, fmt.Errorf("invalid value %q: not a number", value)
+	}
+
+	if unit := strings.TrimLeft(value[end:], cSpaces); unit != "" {
+		// the unit is at most 3 characters which are not spaces, followed by spaces only
+		n := 0
+		for n < len(unit) && n < 3 && !isCSpace(unit[n]) {
+			n++
+		}
+		name := unit[:n]
+		if strings.TrimLeft(unit[n:], cSpaces) != "" {
+			name = ""
+		}
+		i := slices.IndexFunc(millisecondsUnits, func(u millisecondsUnit) bool { return u.name == name })
+		if i < 0 {
+			return 0, fmt.Errorf(`invalid value %q: the valid units are "us", "ms", "s", "min", "h" and "d"`, value)
+		}
+		// (the conversions to float64 prevent a fused multiply-add: PostgreSQL rounds each operation)
+		number = float64(number * millisecondsUnits[i].milliseconds)
+		if i+1 < len(millisecondsUnits) {
+			smaller := millisecondsUnits[i+1].milliseconds
+			number = float64(math.RoundToEven(number/smaller) * smaller)
+		}
+	}
+
+	number = math.RoundToEven(number)
+	if !(number >= 0 && number <= math.MaxInt32) {
+		return 0, fmt.Errorf("invalid value %q: it is not between 0 and %d milliseconds", value, math.MaxInt32)
+	}
+	return int(number), nil
+}
+
+// cSpaces are the characters for which isspace is true in the C locale.
+const cSpaces = " \t\n\v\f\r"
+
+func isCSpace(c byte) bool {
+	return strings.IndexByte(cSpaces, c) >= 0
+}
+
+// digitValue returns the value of a decimal or hexadecimal digit, or -1.
+func digitValue(c byte) int {
+	switch {
+	case '0' <= c && c <= '9':
+		return int(c - '0')
+	case 'a' <= c && c <= 'f':
+		return int(c-'a') + 10
+	case 'A' <= c && c <= 'F':
+		return int(c-'A') + 10
+	}
+	return -1
+}
+
+// scanCLong reads the integer at the start of s like strtol(s, &end, 0) with a 64-bit long:
+// spaces, an optional sign, then a hexadecimal (0x1f), binary (0b101), octal (017) or decimal integer. It
+// returns the integer, the length which is read (0 when there is no integer) and whether the
+// integer overflows a long.
+func scanCLong(s string) (float64, int, bool) {
+	i := 0
+	for i < len(s) && isCSpace(s[i]) {
+		i++
+	}
+	negative := i < len(s) && s[i] == '-'
+	if i < len(s) && (s[i] == '-' || s[i] == '+') {
+		i++
+	}
+	base := 10
+	if i < len(s) && s[i] == '0' {
+		// "0x" which is not followed by a hexadecimal digit is the integer 0, "0b" too
+		switch {
+		case i+2 < len(s) && (s[i+1] == 'x' || s[i+1] == 'X') && digitValue(s[i+2]) >= 0:
+			base = 16
+			i += 2
+		case i+2 < len(s) && (s[i+1] == 'b' || s[i+1] == 'B') && (s[i+2] == '0' || s[i+2] == '1'):
+			base = 2
+			i += 2
+		default:
+			base = 8
+		}
+	}
+	limit := uint64(math.MaxInt64)
+	if negative {
+		limit++
+	}
+	var n uint64
+	overflow := false
+	start := i
+	for ; i < len(s); i++ {
+		digit := digitValue(s[i])
+		if digit < 0 || digit >= base {
+			break
+		}
+		if n > (limit-uint64(digit))/uint64(base) {
+			overflow = true
+		} else {
+			n = n*uint64(base) + uint64(digit)
+		}
+	}
+	if i == start {
+		return 0, 0, false
+	}
+	number := float64(n)
+	if negative {
+		number = -number
+	}
+	return number, i, overflow
+}
+
+// scanCDouble reads the number at the start of s like strtod(s, &end): spaces, an optional
+// sign, then a decimal number with an optional exponent (1.5, .5, 1., 1e-3) or a hexadecimal
+// one with an optional binary exponent (0x1.8, 0x1p4). It returns the number and the length
+// which is read (0 when there is no number), or an error when the number overflows a double.
+// (parse_int never reads the infinities and NaN of strtod: strtol stops before them.)
+func scanCDouble(s string) (float64, int, error) {
+	i := 0
+	for i < len(s) && isCSpace(s[i]) {
+		i++
+	}
+	start := i
+	if i < len(s) && (s[i] == '-' || s[i] == '+') {
+		i++
+	}
+	// mantissa returns the position after the digits of the base from j, with one decimal
+	// point, and how many digits there are
+	mantissa := func(j, base int) (int, int) {
+		n := 0
+		for point := false; j < len(s); j++ {
+			if s[j] == '.' && !point {
+				point = true
+				continue
+			}
+			if digit := digitValue(s[j]); digit < 0 || digit >= base {
+				break
+			}
+			n++
+		}
+		return j, n
+	}
+
+	var end, n int
+	hex := i+1 < len(s) && s[i] == '0' && (s[i+1] == 'x' || s[i+1] == 'X')
+	if hex {
+		end, n = mantissa(i+2, 16)
+	}
+	// (strconv needs the binary exponent of a hexadecimal number)
+	exponent, suffix := "pP", "p0"
+	if n == 0 {
+		// a decimal number, or the 0 of "0x" without a hexadecimal digit
+		end, n = mantissa(i, 10)
+		exponent, suffix = "eE", ""
+	}
+	if n == 0 {
+		return 0, 0, nil
+	}
+	if end < len(s) && strings.IndexByte(exponent, s[end]) >= 0 {
+		k := end + 1
+		if k < len(s) && (s[k] == '-' || s[k] == '+') {
+			k++
+		}
+		digits := k
+		for digits < len(s) && '0' <= s[digits] && s[digits] <= '9' {
+			digits++
+		}
+		if digits > k {
+			end, suffix = digits, ""
+		}
+	}
+
+	number, err := strconv.ParseFloat(s[start:end]+suffix, 64)
+	if err != nil {
+		// an overflow. Go reads an underflow (1e-400) as 0 or as a subnormal number without an
+		// error, where strtod fails with ERANGE: PostgreSQL refuses such a value, so it is never
+		// in rolconfig.
+		return 0, 0, err
+	}
+	return number, end, nil
 }
 
 // readAssumeRole searches for a role entry in the rolconfig array.
@@ -810,12 +1002,10 @@ func resourcePostgreSQLRoleUpdate(db *DBConnection, d *schema.ResourceData) erro
 		return err
 	}
 
-	if err = setStatementTimeout(txn, d); err != nil {
-		return err
-	}
-
-	if err = setIdleInTransactionSessionTimeout(txn, d); err != nil {
-		return err
+	for _, setting := range []string{roleStatementTimeoutAttr, roleIdleInTransactionSessionTimeoutAttr} {
+		if err = setRoleTimeout(txn, d, setting); err != nil {
+			return err
+		}
 	}
 
 	if err = setAssumeRole(txn, d); err != nil {
@@ -1198,52 +1388,27 @@ func alterSearchPath(txn *sql.Tx, d *schema.ResourceData) error {
 	return nil
 }
 
-func setStatementTimeout(txn *sql.Tx, d *schema.ResourceData) error {
-	if !d.HasChange(roleStatementTimeoutAttr) {
+// setRoleTimeout sets the setting (statement_timeout or idle_in_transaction_session_timeout,
+// in milliseconds) of the role, or resets it with 0.
+//
+// 0 resets the setting: this provider does not set PostgreSQL's 0 (no timeout) for a role,
+// because in its schema 0 means no setting of the role, like no value, as it always has. The
+// SDK (terraform-plugin-sdk v2) has no null for an integer: an absent attribute is 0 in the
+// plan and in the state, and a change between no value and 0 is never planned. Telling them
+// apart would need another value for no setting (e.g. -1) in the state of every role, which
+// would change existing roles on an upgrade of the provider.
+func setRoleTimeout(txn *sql.Tx, d *schema.ResourceData, setting string) error {
+	if !d.HasChange(setting) {
 		return nil
 	}
 
 	roleName := d.Get(roleNameAttr).(string)
-	statementTimeout := d.Get(roleStatementTimeoutAttr).(int)
-	if statementTimeout != 0 {
-		sql := fmt.Sprintf(
-			"ALTER ROLE %s SET statement_timeout TO %d", pq.QuoteIdentifier(roleName), statementTimeout,
-		)
-		if _, err := txn.Exec(sql); err != nil {
-			return fmt.Errorf("could not set statement_timeout %d for %s: %w", statementTimeout, roleName, err)
-		}
-	} else {
-		sql := fmt.Sprintf(
-			"ALTER ROLE %s RESET statement_timeout", pq.QuoteIdentifier(roleName),
-		)
-		if _, err := txn.Exec(sql); err != nil {
-			return fmt.Errorf("could not reset statement_timeout for %s: %w", roleName, err)
-		}
+	sql := fmt.Sprintf("ALTER ROLE %s RESET %s", pq.QuoteIdentifier(roleName), setting)
+	if timeout := d.Get(setting).(int); timeout != 0 {
+		sql = fmt.Sprintf("ALTER ROLE %s SET %s TO %d", pq.QuoteIdentifier(roleName), setting, timeout)
 	}
-	return nil
-}
-
-func setIdleInTransactionSessionTimeout(txn *sql.Tx, d *schema.ResourceData) error {
-	if !d.HasChange(roleIdleInTransactionSessionTimeoutAttr) {
-		return nil
-	}
-
-	roleName := d.Get(roleNameAttr).(string)
-	idleInTransactionSessionTimeout := d.Get(roleIdleInTransactionSessionTimeoutAttr).(int)
-	if idleInTransactionSessionTimeout != 0 {
-		sql := fmt.Sprintf(
-			"ALTER ROLE %s SET idle_in_transaction_session_timeout TO %d", pq.QuoteIdentifier(roleName), idleInTransactionSessionTimeout,
-		)
-		if _, err := txn.Exec(sql); err != nil {
-			return fmt.Errorf("could not set idle_in_transaction_session_timeout %d for %s: %w", idleInTransactionSessionTimeout, roleName, err)
-		}
-	} else {
-		sql := fmt.Sprintf(
-			"ALTER ROLE %s RESET idle_in_transaction_session_timeout", pq.QuoteIdentifier(roleName),
-		)
-		if _, err := txn.Exec(sql); err != nil {
-			return fmt.Errorf("could not reset idle_in_transaction_session_timeout for %s: %w", roleName, err)
-		}
+	if _, err := txn.Exec(sql); err != nil {
+		return fmt.Errorf("could not set %s of role %s: %w", setting, roleName, err)
 	}
 	return nil
 }
