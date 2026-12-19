@@ -25,6 +25,10 @@ cleanup() {
     if [ -d "$WORK/app" ]; then
         TF_VAR_passwords='{}' "$TERRAFORM" -chdir="$WORK/app" destroy -input=false -auto-approve -var audit=none > /dev/null 2>&1 || true
     fi
+    if [ -d "$WORK/dropped" ]; then
+        "$TERRAFORM" -chdir="$WORK/dropped" destroy -input=false -auto-approve -refresh=false > /dev/null 2>&1 || true
+        sql "DROP SCHEMA IF EXISTS e2e_dropped CASCADE; DROP ROLE IF EXISTS e2e_dropped_reader" > /dev/null 2>&1 || true
+    fi
     rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -172,6 +176,53 @@ echo
 echo "## $TERRAFORM destroy"
 tf destroy -input=false -no-color -auto-approve -var-file=audit-off.tfvars | grep -E "^(Destroy complete|Error)" || true
 expect_sql "the role and the database are deleted" '0' "SELECT (SELECT count(*) FROM pg_roles WHERE rolname = 'e2e_app') + (SELECT count(*) FROM pg_database WHERE datname = 'e2e_app')"
+
+# --- Grants whose objects are dropped outside of Terraform
+
+echo
+echo "## Objects of grants dropped outside of Terraform"
+mkdir "$WORK/dropped"
+cp "$HERE/dropped-objects/main.tf" "$WORK/dropped/"
+TFDIR="$WORK/dropped"
+# (what a run which was killed may have left)
+sql "DROP SCHEMA IF EXISTS e2e_dropped CASCADE; DROP ROLE IF EXISTS e2e_dropped_reader"
+sql "CREATE ROLE e2e_dropped_reader"
+sql "CREATE SCHEMA e2e_dropped"
+sql "CREATE TABLE e2e_dropped.t1 (a int); CREATE TABLE e2e_dropped.t2 (a int); CREATE TABLE e2e_dropped.t3 (a int)"
+sql "CREATE FUNCTION e2e_dropped.f(integer) RETURNS integer LANGUAGE sql AS 'SELECT 1'"
+
+# The privileges of e2e_dropped_reader on each table of the schema: t1=INSERT,SELECT t2=...
+TABLE_PRIVILEGES="SELECT string_agg(c.relname || '=' || coalesce((SELECT string_agg(a.privilege_type, ',' ORDER BY a.privilege_type) FROM aclexplode(c.relacl) a WHERE a.grantee = 'e2e_dropped_reader'::regrole), ''), ' ' ORDER BY c.relname) FROM pg_class c WHERE c.relnamespace = 'e2e_dropped'::regnamespace AND c.relkind = 'r'"
+FUNCTION_PRIVILEGES="SELECT count(*) FROM pg_proc p, aclexplode(p.proacl) a WHERE p.pronamespace = 'e2e_dropped'::regnamespace AND a.grantee = 'e2e_dropped_reader'::regrole"
+
+apply
+expect_sql "the tables are granted" 't1=INSERT,SELECT t2=INSERT,SELECT t3=INSERT,SELECT' "$TABLE_PRIVILEGES"
+expect_sql "the function is granted" '1' "$FUNCTION_PRIVILEGES"
+
+sql "DROP TABLE e2e_dropped.t1"
+plan_check "a table dropped outside of Terraform is removed from the objects: the grant is replaced" '{
+  "postgresql_grant.tables": {"actions": ["delete", "create"]}
+}' -var 'tables=["t2", "t3"]' -var 'table_privileges=["SELECT"]'
+apply -var 'tables=["t2", "t3"]' -var 'table_privileges=["SELECT"]'
+expect_sql "the other tables have the privileges of the new grant" 't2=SELECT t3=SELECT' "$TABLE_PRIVILEGES"
+
+# Without the refresh, the state still names the objects which were dropped
+sql "DROP TABLE e2e_dropped.t2; DROP FUNCTION e2e_dropped.f(integer)"
+echo
+echo "## $TERRAFORM destroy -refresh=false, after a table and the function were dropped"
+if ! tf destroy -input=false -no-color -auto-approve -refresh=false -var 'tables=["t2", "t3"]' -var 'table_privileges=["SELECT"]' > "$WORK/destroy.txt" 2>&1; then
+    cat "$WORK/destroy.txt"
+    echo "FAIL: the grants whose objects were dropped outside of Terraform are not destroyed"
+    exit 1
+fi
+grep -E "^Destroy complete" "$WORK/destroy.txt"
+expect_sql "the privileges on the table which still exists are revoked" 't3=' "$TABLE_PRIVILEGES"
+if ! python3 -c 'import json, sys; sys.exit(1 if json.load(open(sys.argv[1]))["resources"] else 0)' "$WORK/dropped/terraform.tfstate"; then
+    echo "FAIL: resources are left in the state"
+    exit 1
+fi
+echo "ok: nothing is left in the state"
+sql "DROP SCHEMA e2e_dropped CASCADE; DROP ROLE e2e_dropped_reader"
 
 # --- The module examples/app-database: a database for an application which creates its tables itself
 

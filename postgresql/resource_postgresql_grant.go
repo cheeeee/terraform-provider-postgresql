@@ -2,8 +2,10 @@ package postgresql
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -12,6 +14,7 @@ import (
 
 	// Use Postgres as SQL driver
 	"github.com/lib/pq"
+	"github.com/lib/pq/pqerror"
 )
 
 var allowedObjectTypes = []string{
@@ -266,6 +269,18 @@ func resourcePostgreSQLGrantCreateOrUpdate(db *DBConnection, d *schema.ResourceD
 func resourcePostgreSQLGrantDelete(db *DBConnection, d *schema.ResourceData) error {
 	if err := validateFeatureSupport(db, d); err != nil {
 		return fmt.Errorf("feature is not supported: %v", err)
+	}
+
+	// The privileges of a role, on a database or in a schema which were dropped outside of Terraform are gone with
+	// them: there is nothing to revoke, and connecting to the database or looking for the owners of the schema would
+	// fail (with -refresh=false, or when they are dropped after the refresh).
+	exists, err := checkRoleDBSchemaExists(db, d)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		log.Printf("[WARN] the role, the database or the schema of the grant %s does not exist anymore: nothing to revoke", d.Id())
+		return nil
 	}
 
 	database := d.Get("database").(string)
@@ -1075,10 +1090,81 @@ func revokeRolePrivileges(txn *sql.Tx, d *schema.ResourceData, usePrevious bool)
 		// Query is empty, don't run anything
 		return nil
 	}
-	if _, err := txn.Exec(query); err != nil {
-		return fmt.Errorf("could not execute revoke query: %w", err)
+	missing, err := execRevokeQuery(txn, query)
+	if err != nil || !missing {
+		return err
+	}
+
+	// An object of the grant was dropped outside of Terraform. PostgreSQL refuses the whole statement for it, so the
+	// privileges are revoked object by object (column by column for a column grant), and only the objects which do
+	// not exist are skipped.
+	for _, query := range revokeQueriesByObject(getter) {
+		if _, err := execRevokeQuery(txn, query); err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+// revokeQueriesByObject returns the revoke query of each object of the grant (of each column of a column grant),
+// or none when the grant names fewer than two of them: its revoke query is then already the one of its object.
+func revokeQueriesByObject(getter ResourceSchemeGetter) []string {
+	attribute := "objects"
+	if getter("object_type").(string) == "column" {
+		attribute = "columns"
+	}
+	objects := getter(attribute).(*schema.Set)
+	if objects.Len() < 2 {
+		return nil
+	}
+
+	queries := make([]string, 0, objects.Len())
+	for _, object := range objects.List() {
+		single := schema.NewSet(schema.HashString, []any{object})
+		queries = append(queries, createRevokeQuery(func(name string) any {
+			if name == attribute {
+				return single
+			}
+			return getter(name)
+		}))
+	}
+	return queries
+}
+
+// missingObjectErrors are the SQLSTATEs of a REVOKE which names an object that does not exist: a relation (table,
+// sequence), a column, a function (procedure, routine), a type, domain, language, large object, tablespace,
+// foreign data wrapper, server or role (undefined_object), or the schema of the object.
+var missingObjectErrors = []pqerror.Code{
+	pqerror.UndefinedTable,
+	pqerror.UndefinedColumn,
+	pqerror.UndefinedFunction,
+	pqerror.UndefinedObject,
+	pqerror.InvalidSchemaName,
+}
+
+// execRevokeQuery executes a revoke query in a savepoint. When PostgreSQL refuses it because an object it names does
+// not exist, there is nothing to revoke on this object: the savepoint is rolled back, which keeps the transaction
+// usable, and missing is true. Any other failure is returned. The savepoint is released in both cases (a rolled back
+// savepoint stays open), so that the revoke queries of several objects do not pile savepoints up.
+func execRevokeQuery(txn *sql.Tx, query string) (missing bool, err error) {
+	if _, err := txn.Exec("SAVEPOINT tfpg_revoke"); err != nil {
+		return false, fmt.Errorf("could not create the savepoint of the revoke query: %w", err)
+	}
+	if _, err := txn.Exec(query); err != nil {
+		pqErr, ok := errors.AsType[*pq.Error](err)
+		if !ok || !slices.Contains(missingObjectErrors, pqErr.Code) {
+			return false, fmt.Errorf("could not execute revoke query: %w", err)
+		}
+		log.Printf("[WARN] revoke query not executed, an object it names does not exist anymore: %s: %v", query, err)
+		if _, err := txn.Exec("ROLLBACK TO SAVEPOINT tfpg_revoke"); err != nil {
+			return false, fmt.Errorf("could not roll back the revoke query: %w", err)
+		}
+		missing = true
+	}
+	if _, err := txn.Exec("RELEASE SAVEPOINT tfpg_revoke"); err != nil {
+		return false, fmt.Errorf("could not release the savepoint of the revoke query: %w", err)
+	}
+	return missing, nil
 }
 
 // getNamedObjectsOwners returns the owners of the named objects, which are granted to the connected
