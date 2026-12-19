@@ -1741,6 +1741,111 @@ resource "postgresql_grant" "database" {
 	})
 }
 
+// Privileges granted, and revoked, at the same time to roles which are members of one another and
+// which have members in common: each resource locks its role and the members of the role, and none
+// of them is aborted for a deadlock.
+func TestAccPostgresqlGrant_ConcurrentOnRolesWithMembersInCommon(t *testing.T) {
+	skipIfNotAcc(t)
+
+	dbSuffix, teardown := setupTestDatabase(t, true, true)
+	defer teardown()
+
+	dbName, _ := getTestDBNames(dbSuffix)
+	dsn := testPostgresDSN(t)
+
+	config := fmt.Sprintf(`
+# The members are created before the groups: their OIDs are lower
+resource "postgresql_role" "member" {
+  count = 3
+  name  = "tf_tests_lock_member_${count.index}"
+  # the memberships are managed by postgresql_grant_role
+  lifecycle {
+    ignore_changes = [roles]
+  }
+}
+
+resource "postgresql_role" "group" {
+  count      = 4
+  name       = "tf_tests_lock_group_${count.index}"
+  depends_on = [postgresql_role.member]
+  # the memberships are managed by postgresql_grant_role
+  lifecycle {
+    ignore_changes = [roles]
+  }
+}
+
+# Every member is a member of every group
+resource "postgresql_grant_role" "member" {
+  count      = 12
+  role       = postgresql_role.member[count.index %% 3].name
+  grant_role = postgresql_role.group[floor(count.index / 3)].name
+}
+
+# Each group is a member of the next one
+resource "postgresql_grant_role" "group" {
+  count      = 3
+  role       = postgresql_role.group[count.index].name
+  grant_role = postgresql_role.group[count.index + 1].name
+}
+
+locals {
+  roles = concat(postgresql_role.group[*].name, postgresql_role.member[*].name)
+}
+
+# The privileges are granted when all the memberships are there, and revoked before them
+
+resource "postgresql_grant" "database" {
+  count       = length(local.roles)
+  database    = "%[1]s"
+  role        = local.roles[count.index]
+  object_type = "database"
+  privileges  = ["CONNECT"]
+  depends_on  = [postgresql_grant_role.member, postgresql_grant_role.group]
+}
+
+resource "postgresql_grant" "schema" {
+  count       = length(local.roles)
+  database    = "%[1]s"
+  role        = local.roles[count.index]
+  schema      = "test_schema"
+  object_type = "schema"
+  privileges  = ["USAGE"]
+  depends_on  = [postgresql_grant_role.member, postgresql_grant_role.group]
+}
+
+resource "postgresql_default_privileges" "tables" {
+  count       = 4
+  database    = "%[1]s"
+  owner       = postgresql_role.group[count.index].name
+  role        = postgresql_role.member[count.index %% 3].name
+  schema      = "test_schema"
+  object_type = "table"
+  privileges  = ["SELECT"]
+  depends_on  = [postgresql_grant_role.member, postgresql_grant_role.group]
+}
+`, dbName)
+
+	resource.Test(t, resource.TestCase{
+		PreCheck: func() {
+			testAccPreCheck(t)
+			testCheckCompatibleVersion(t, featurePrivileges)
+		},
+		Providers: testAccProviders,
+		Steps: []resource.TestStep{
+			{
+				Config: config,
+				Check: resource.ComposeTestCheckFunc(
+					checkGrantRole(t, dsn, "tf_tests_lock_member_2", "tf_tests_lock_group_3", false),
+					checkGrantRole(t, dsn, "tf_tests_lock_group_2", "tf_tests_lock_group_3", false),
+					resource.TestCheckResourceAttr("postgresql_grant.database.6", "privileges.#", "1"),
+					resource.TestCheckResourceAttr("postgresql_grant.schema.6", "privileges.#", "1"),
+					resource.TestCheckResourceAttr("postgresql_default_privileges.tables.3", "privileges.#", "1"),
+				),
+			},
+		},
+	})
+}
+
 // grantedObjectCase describes a grant on an object for the matrix and named object tests.
 type grantedObjectCase struct {
 	// objectType is the object_type value of the resource
