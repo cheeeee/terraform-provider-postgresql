@@ -127,18 +127,14 @@ func resourcePostgreSQLSchemaCreate(db *DBConnection, d *schema.ResourceData) er
 	// we'll need to temporarily grant it membership in the following roles:
 	//  * the owner of the db (to have the permissions to create the schema)
 	//  * the owner of the schema, if it has one (in order to change its owner)
-	var rolesToGrant []string
-
 	dbOwner, err := getDatabaseOwner(txn, database)
 	if err != nil {
 		return err
 	}
-	rolesToGrant = append(rolesToGrant, dbOwner)
 
-	schemaOwner := d.Get("owner").(string)
-	if schemaOwner != "" && schemaOwner != dbOwner {
-		rolesToGrant = append(rolesToGrant, schemaOwner)
-
+	rolesToGrant, err := schemaRolesToGrant(txn, dbOwner, d.Get(schemaOwnerAttr).(string))
+	if err != nil {
+		return err
 	}
 
 	if err := withRolesGranted(txn, rolesToGrant, func() error {
@@ -249,9 +245,12 @@ func resourcePostgreSQLSchemaDelete(db *DBConnection, d *schema.ResourceData) er
 		return nil
 	}
 
-	owner := d.Get("owner").(string)
+	rolesToGrant, err := schemaRolesToGrant(txn, d.Get(schemaOwnerAttr).(string))
+	if err != nil {
+		return err
+	}
 
-	if err = withRolesGranted(txn, []string{owner}, func() error {
+	if err = withRolesGranted(txn, rolesToGrant, func() error {
 		dropMode := "RESTRICT"
 		if d.Get(schemaDropCascade).(bool) {
 			dropMode = "CASCADE"
@@ -370,17 +369,17 @@ func resourcePostgreSQLSchemaUpdate(db *DBConnection, d *schema.ResourceData) er
 	defer deferredRollback(txn)
 
 	// If the authenticated user is not a superuser, it needs to be a member of
-	// the old and the new owners to change the owner of the schema (see
-	// resourcePostgreSQLSchemaCreate).
-	var rolesToGrant []string
-	if d.HasChange(schemaOwnerAttr) {
+	// the owner to rename the schema, and of the old and the new owners to change
+	// the owner of the schema (see resourcePostgreSQLSchemaCreate).
+	var owners []string
+	if d.HasChange(schemaNameAttr) || d.HasChange(schemaOwnerAttr) {
 		oldOwner, newOwner := d.GetChange(schemaOwnerAttr)
-		if newOwner.(string) != "" {
-			rolesToGrant = append(rolesToGrant, newOwner.(string))
-		}
-		if oldOwner.(string) != "" {
-			rolesToGrant = append(rolesToGrant, oldOwner.(string))
-		}
+		owners = append(owners, newOwner.(string), oldOwner.(string))
+	}
+
+	rolesToGrant, err := schemaRolesToGrant(txn, owners...)
+	if err != nil {
+		return err
 	}
 
 	if err := withRolesGranted(txn, rolesToGrant, func() error {
@@ -451,7 +450,6 @@ func setSchemaPolicy(txn *sql.Tx, d *schema.ResourceData) error {
 	}
 
 	schemaName := d.Get(schemaNameAttr).(string)
-	owner := d.Get(schemaOwnerAttr).(string)
 
 	oraw, nraw := d.GetChange(schemaPolicyAttr)
 	oldPolicies := mergeSchemaPolicies(oraw.(*schema.Set).List())
@@ -492,9 +490,9 @@ func setSchemaPolicy(txn *sql.Tx, d *schema.ResourceData) error {
 		}
 	}
 
-	rolesToGrant := []string{}
-	if owner != "" {
-		rolesToGrant = append(rolesToGrant, owner)
+	rolesToGrant, err := schemaRolesToGrant(txn, d.Get(schemaOwnerAttr).(string))
+	if err != nil {
+		return err
 	}
 
 	return withRolesGranted(txn, rolesToGrant, func() error {
@@ -505,6 +503,25 @@ func setSchemaPolicy(txn *sql.Tx, d *schema.ResourceData) error {
 		}
 		return nil
 	})
+}
+
+// schemaRolesToGrant returns the roles which withRolesGranted grants to the connected
+// user to act as the given owners, once each and without the empty ones.
+// pg_database_owner cannot have explicit members: it is replaced by the owner of the
+// current database, which is implicitly its only member (see resolveOwners).
+func schemaRolesToGrant(db QueryAble, owners ...string) ([]string, error) {
+	resolved, err := resolveOwners(db, owners)
+	if err != nil {
+		return nil, err
+	}
+
+	var roles []string
+	for _, role := range resolved {
+		if role != "" && !sliceContainsStr(roles, role) {
+			roles = append(roles, role)
+		}
+	}
+	return roles, nil
 }
 
 // revokeAllSchemaPolicy returns the queries which remove the privileges of the

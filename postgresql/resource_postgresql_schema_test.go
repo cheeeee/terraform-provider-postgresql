@@ -1,8 +1,12 @@
 package postgresql
 
 import (
+	"context"
 	"database/sql"
+	"database/sql/driver"
+	"errors"
 	"fmt"
+	"io"
 	"regexp"
 	"strings"
 	"testing"
@@ -10,6 +14,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/resource"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 	"github.com/lib/pq"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestAccPostgresqlSchema_Basic(t *testing.T) {
@@ -945,6 +951,222 @@ func TestAccPostgresqlSchema_Import(t *testing.T) {
 			},
 		},
 	})
+}
+
+// TestAccPostgresqlSchema_DatabaseOwnerRole manages a schema owned by pg_database_owner in a
+// database which belongs to another role than the connected user (cyrilgdn#677). A user which
+// is not a superuser (switch_rds.sh) cannot be granted pg_database_owner, which has no explicit
+// members: it is granted the owner of the database, the implicit member of pg_database_owner.
+func TestAccPostgresqlSchema_DatabaseOwnerRole(t *testing.T) {
+	skipIfNotAcc(t)
+	if version := testServerVersionNum(t); version < 140000 {
+		t.Skipf("pg_database_owner exists since PostgreSQL 14, not in %d", version)
+	}
+
+	dbSuffix, teardown := setupTestDatabase(t, true, true)
+	defer teardown()
+
+	dbName, roleName := getTestDBNames(dbSuffix)
+	otherOwner := roleName + "_owner"
+	grantee := roleName + "_grantee"
+	config := getTestConfig(t)
+
+	// Registered after setupTestDatabase, so that they run before the teardown of the database.
+	defer createTestRole(t, otherOwner)()
+	defer createTestRole(t, grantee)()
+
+	// The database belongs to roleName during the test, then to the connected user again,
+	// who drops it in the teardown.
+	setDatabaseOwner := func(owner string) {
+		dbExecute(t, config.connStr("postgres"), fmt.Sprintf(
+			"GRANT %[1]s TO CURRENT_USER; ALTER DATABASE %[2]s OWNER TO %[3]s; REVOKE %[1]s FROM CURRENT_USER",
+			roleName, dbName, owner,
+		))
+	}
+	setDatabaseOwner(roleName)
+	defer setDatabaseOwner("CURRENT_USER")
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:     func() { testAccPreCheck(t) },
+		Providers:    testAccProviders,
+		CheckDestroy: testAccCheckPostgresqlSchemaDestroy,
+		Steps: []resource.TestStep{
+			{
+				Config: testAccPostgresqlSchemaDatabaseOwnerRoleConfig(dbName, "tf_db_owner", "pg_database_owner", "usage = true", grantee),
+				Check: resource.ComposeTestCheckFunc(
+					testAccCheckPostgresqlSchemaExists("postgresql_schema.test", "tf_db_owner"),
+					resource.TestCheckResourceAttr("postgresql_schema.test", "owner", "pg_database_owner"),
+					testAccCheckSchemaOwner(dbName, "tf_db_owner", "pg_database_owner"),
+					testAccCheckSchemaPrivilege(dbName, "tf_db_owner", grantee, "USAGE", "granted"),
+					testAccCheckSchemaPrivilege(dbName, "tf_db_owner", grantee, "CREATE", "absent"),
+					// An existing schema is adopted and given to pg_database_owner
+					testAccCheckSchemaOwner(dbName, "dev_schema", "pg_database_owner"),
+					testAccCheckRoleNotUsable(roleName),
+				),
+			},
+			{
+				ResourceName:      "postgresql_schema.test",
+				ImportState:       true,
+				ImportStateId:     fmt.Sprintf("%s.tf_db_owner", dbName),
+				ImportStateVerify: true,
+				// The policy is only read for the roles which have a policy block
+				// in the state, and the two flags have no catalog equivalent.
+				ImportStateVerifyIgnore: []string{schemaPolicyAttr, schemaIfNotExists, schemaDropCascade},
+			},
+			{
+				Config: testAccPostgresqlSchemaDatabaseOwnerRoleConfig(dbName, "tf_db_owner", "pg_database_owner", "usage_with_grant = true\n    create = true", grantee),
+				Check: resource.ComposeTestCheckFunc(
+					testAccCheckSchemaPrivilege(dbName, "tf_db_owner", grantee, "USAGE", "grantable"),
+					testAccCheckSchemaPrivilege(dbName, "tf_db_owner", grantee, "CREATE", "granted"),
+					testAccCheckRoleNotUsable(roleName),
+				),
+			},
+			{
+				Config: testAccPostgresqlSchemaDatabaseOwnerRoleConfig(dbName, "tf_db_owner", otherOwner, "usage_with_grant = true\n    create = true", grantee),
+				Check: resource.ComposeTestCheckFunc(
+					testAccCheckSchemaOwner(dbName, "tf_db_owner", otherOwner),
+					testAccCheckRoleNotUsable(roleName),
+				),
+			},
+			{
+				// The owner and the policy change in the same update
+				Config: testAccPostgresqlSchemaDatabaseOwnerRoleConfig(dbName, "tf_db_owner", "pg_database_owner", "usage = true", grantee),
+				Check: resource.ComposeTestCheckFunc(
+					testAccCheckSchemaOwner(dbName, "tf_db_owner", "pg_database_owner"),
+					testAccCheckSchemaPrivilege(dbName, "tf_db_owner", grantee, "USAGE", "granted"),
+					testAccCheckSchemaPrivilege(dbName, "tf_db_owner", grantee, "CREATE", "absent"),
+					testAccCheckRoleNotUsable(roleName),
+				),
+			},
+			{
+				Config: testAccPostgresqlSchemaDatabaseOwnerRoleConfig(dbName, "tf_db_owner_renamed", "pg_database_owner", "usage = true", grantee),
+				Check: resource.ComposeTestCheckFunc(
+					testAccCheckPostgresqlSchemaExists("postgresql_schema.test", "tf_db_owner_renamed"),
+					testAccCheckPostgresqlSchemaNotExists(dbName, "tf_db_owner"),
+					testAccCheckSchemaOwner(dbName, "tf_db_owner_renamed", "pg_database_owner"),
+					testAccCheckRoleNotUsable(roleName),
+				),
+			},
+		},
+	})
+}
+
+func testAccPostgresqlSchemaDatabaseOwnerRoleConfig(database, schemaName, owner, policy, role string) string {
+	return fmt.Sprintf(`
+resource "postgresql_schema" "test" {
+  name     = "%[2]s"
+  database = "%[1]s"
+  owner    = "%[3]s"
+
+  policy {
+    %[4]s
+    role = "%[5]s"
+  }
+}
+
+# dev_schema already exists (see setupTestDatabase)
+resource "postgresql_schema" "adopted" {
+  name     = "dev_schema"
+  database = "%[1]s"
+  owner    = "pg_database_owner"
+}
+`, database, schemaName, owner, policy, role)
+}
+
+// testAccCheckRoleNotUsable checks that the connected user does not have the privileges of the
+// role (unless it is a superuser): the roles granted to it for an operation are revoked after it.
+func testAccCheckRoleNotUsable(role string) resource.TestCheckFunc {
+	return func(*terraform.State) error {
+		db, err := testAccProvider.Meta().(*Client).Connect()
+		if err != nil {
+			return err
+		}
+
+		var superuser, usable bool
+		if err := db.QueryRow(
+			"SELECT rolsuper, pg_has_role(current_user, $1, 'USAGE') FROM pg_roles WHERE rolname = current_user", role,
+		).Scan(&superuser, &usable); err != nil {
+			return fmt.Errorf("could not check the membership of the connected user in %s: %w", role, err)
+		}
+		if usable && !superuser {
+			return fmt.Errorf("the connected user still has the privileges of %s", role)
+		}
+		return nil
+	}
+}
+
+// TestSchemaRolesToGrant checks, without a server, the roles granted to act as the owners
+// of a schema: pg_database_owner is replaced by the owner of the database, each role is
+// granted once and an empty owner is not granted.
+func TestSchemaRolesToGrant(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		owners []string
+		want   []string
+	}{
+		{"no owner", nil, nil},
+		{"empty owner", []string{""}, nil},
+		{"one owner", []string{"app"}, []string{"app"}},
+		{"each role once, in order", []string{"app", "other", "app"}, []string{"app", "other"}},
+		{"pg_database_owner", []string{"pg_database_owner"}, []string{"db_owner"}},
+		// Create: the owner of the database, then the owner of the schema
+		{"owner of the database and pg_database_owner", []string{"db_owner", "pg_database_owner"}, []string{"db_owner"}},
+		// Update: the new owner, then the old one (the same one for a rename)
+		{"owner changed from pg_database_owner", []string{"app", "pg_database_owner"}, []string{"app", "db_owner"}},
+		{"owner changed to pg_database_owner", []string{"pg_database_owner", "app"}, []string{"db_owner", "app"}},
+		{"renamed", []string{"pg_database_owner", "pg_database_owner"}, []string{"db_owner"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			db := sql.OpenDB(fakeDatabaseOwner{owner: "db_owner"})
+			defer closeDB(t, db)
+
+			roles, err := schemaRolesToGrant(db, test.owners...)
+			require.NoError(t, err)
+			assert.Equal(t, test.want, roles)
+		})
+	}
+
+	t.Run("owner of the database not found", func(t *testing.T) {
+		db := sql.OpenDB(fakeDatabaseOwner{})
+		defer closeDB(t, db)
+
+		_, err := schemaRolesToGrant(db, "app", "pg_database_owner")
+		assert.ErrorContains(t, err, "could not find database")
+	})
+}
+
+// fakeDatabaseOwner is a database/sql connector without a server, which only answers the
+// query of getDatabaseOwner for the current database: with owner, or no row if it is empty.
+type fakeDatabaseOwner struct{ owner string }
+
+func (f fakeDatabaseOwner) Connect(context.Context) (driver.Conn, error) { return f, nil }
+func (f fakeDatabaseOwner) Driver() driver.Driver                        { return f }
+func (f fakeDatabaseOwner) Open(string) (driver.Conn, error)             { return f, nil }
+func (f fakeDatabaseOwner) Close() error                                 { return nil }
+func (f fakeDatabaseOwner) Begin() (driver.Tx, error)                    { return nil, errors.ErrUnsupported }
+func (f fakeDatabaseOwner) Prepare(string) (driver.Stmt, error)          { return nil, errors.ErrUnsupported }
+
+func (f fakeDatabaseOwner) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	if !strings.Contains(query, "datname = current_database()") {
+		return nil, fmt.Errorf("fakeDatabaseOwner: unexpected query %s", query)
+	}
+	rows := &fakeDatabaseOwnerRows{}
+	if f.owner != "" {
+		rows.owners = []string{f.owner}
+	}
+	return rows, nil
+}
+
+type fakeDatabaseOwnerRows struct{ owners []string }
+
+func (r *fakeDatabaseOwnerRows) Columns() []string { return []string{"rolname"} }
+func (r *fakeDatabaseOwnerRows) Close() error      { return nil }
+func (r *fakeDatabaseOwnerRows) Next(dest []driver.Value) error {
+	if len(r.owners) == 0 {
+		return io.EOF
+	}
+	dest[0], r.owners = r.owners[0], r.owners[1:]
+	return nil
 }
 
 func testAccPostgresqlSchemaPolicyConfig(database, roleName, policy string) string {
