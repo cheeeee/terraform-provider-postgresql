@@ -306,19 +306,20 @@ func resourcePostgreSQLGrantDelete(db *DBConnection, d *schema.ResourceData) err
 func readDatabaseRolePrivileges(txn *sql.Tx, db *DBConnection, d *schema.ResourceData, roleOID uint32) error {
 	dbName := d.Get("database").(string)
 	query := `
-SELECT array_agg(privilege_type)
+SELECT array_agg(privilege_type), (SELECT ` + ownedByRoleExpr(d, "datdba", "$2") + ` FROM pg_database WHERE datname=$1)
 FROM (
-	SELECT (aclexplode(datacl)).* FROM pg_database WHERE datname=$1
+	SELECT (aclexplode(COALESCE(datacl, acldefault('d', datdba)))).* FROM pg_database WHERE datname=$1
 ) as privileges
 WHERE grantee = $2` + grantorClause(d, "") + `
 `
 
 	var privileges pq.ByteaArray
-	if err := txn.QueryRow(query, dbName, roleOID).Scan(&privileges); err != nil {
+	var owned sql.NullBool
+	if err := txn.QueryRow(query, dbName, roleOID).Scan(&privileges, &owned); err != nil {
 		return fmt.Errorf("could not read privileges for database %s: %w", dbName, err)
 	}
 	granted := pgArrayToSet(privileges)
-	if !resourcePrivilegesEqual(granted, db, d) {
+	if !grantedPrivilegesMatch(granted, owned.Bool, db, d) {
 		return d.Set("privileges", granted)
 	}
 	return nil
@@ -327,20 +328,21 @@ WHERE grantee = $2` + grantorClause(d, "") + `
 func readSchemaRolePrivileges(txn *sql.Tx, db *DBConnection, d *schema.ResourceData, roleOID uint32) error {
 	dbName := d.Get("schema").(string)
 	query := `
-SELECT array_agg(privilege_type)
+SELECT array_agg(privilege_type), (SELECT ` + ownedByRoleExpr(d, "nspowner", "$2") + ` FROM pg_namespace WHERE nspname=$1)
 FROM (
-	SELECT (aclexplode(nspacl)).* FROM pg_namespace WHERE nspname=$1
+	SELECT (aclexplode(COALESCE(nspacl, acldefault('n', nspowner)))).* FROM pg_namespace WHERE nspname=$1
 ) as privileges
 WHERE grantee = $2` + grantorClause(d, "") + `
 `
 
 	var privileges pq.ByteaArray
-	if err := txn.QueryRow(query, dbName, roleOID).Scan(&privileges); err != nil {
+	var owned sql.NullBool
+	if err := txn.QueryRow(query, dbName, roleOID).Scan(&privileges, &owned); err != nil {
 		return fmt.Errorf("could not read privileges for schema %s: %w", dbName, err)
 	}
 
 	granted := pgArrayToSet(privileges)
-	if !resourcePrivilegesEqual(granted, db, d) {
+	if !grantedPrivilegesMatch(granted, owned.Bool, db, d) {
 		return d.Set("privileges", granted)
 	}
 	return nil
@@ -350,20 +352,21 @@ func readForeignDataWrapperRolePrivileges(txn *sql.Tx, db *DBConnection, d *sche
 	objects := d.Get("objects").(*schema.Set).List()
 	fdwName := objects[0].(string)
 	query := `
-SELECT pg_catalog.array_agg(privilege_type)
+SELECT pg_catalog.array_agg(privilege_type), (SELECT ` + ownedByRoleExpr(d, "fdwowner", "$2") + ` FROM pg_catalog.pg_foreign_data_wrapper WHERE fdwname=$1)
 FROM (
-	SELECT (pg_catalog.aclexplode(fdwacl)).* FROM pg_catalog.pg_foreign_data_wrapper WHERE fdwname=$1
+	SELECT (pg_catalog.aclexplode(COALESCE(fdwacl, pg_catalog.acldefault('F', fdwowner)))).* FROM pg_catalog.pg_foreign_data_wrapper WHERE fdwname=$1
 ) as privileges
 WHERE grantee = $2` + grantorClause(d, "") + `
 `
 
 	var privileges pq.ByteaArray
-	if err := txn.QueryRow(query, fdwName, roleOID).Scan(&privileges); err != nil {
+	var owned sql.NullBool
+	if err := txn.QueryRow(query, fdwName, roleOID).Scan(&privileges, &owned); err != nil {
 		return fmt.Errorf("could not read privileges for foreign data wrapper %s: %w", fdwName, err)
 	}
 
 	granted := pgArrayToSet(privileges)
-	if !resourcePrivilegesEqual(granted, db, d) {
+	if !grantedPrivilegesMatch(granted, owned.Bool, db, d) {
 		return d.Set("privileges", granted)
 	}
 	return nil
@@ -373,20 +376,21 @@ func readForeignServerRolePrivileges(txn *sql.Tx, db *DBConnection, d *schema.Re
 	objects := d.Get("objects").(*schema.Set).List()
 	srvName := objects[0].(string)
 	query := `
-SELECT pg_catalog.array_agg(privilege_type)
+SELECT pg_catalog.array_agg(privilege_type), (SELECT ` + ownedByRoleExpr(d, "srvowner", "$2") + ` FROM pg_catalog.pg_foreign_server WHERE srvname=$1)
 FROM (
-	SELECT (pg_catalog.aclexplode(srvacl)).* FROM pg_catalog.pg_foreign_server WHERE srvname=$1
+	SELECT (pg_catalog.aclexplode(COALESCE(srvacl, pg_catalog.acldefault('S', srvowner)))).* FROM pg_catalog.pg_foreign_server WHERE srvname=$1
 ) as privileges
 WHERE grantee = $2` + grantorClause(d, "") + `
 `
 
 	var privileges pq.ByteaArray
-	if err := txn.QueryRow(query, srvName, roleOID).Scan(&privileges); err != nil {
+	var owned sql.NullBool
+	if err := txn.QueryRow(query, srvName, roleOID).Scan(&privileges, &owned); err != nil {
 		return fmt.Errorf("could not read privileges for foreign server %s: %w", srvName, err)
 	}
 
 	granted := pgArrayToSet(privileges)
-	if !resourcePrivilegesEqual(granted, db, d) {
+	if !grantedPrivilegesMatch(granted, owned.Bool, db, d) {
 		return d.Set("privileges", granted)
 	}
 	return nil
@@ -482,6 +486,14 @@ func readRolePrivileges(txn *sql.Tx, db *DBConnection, d *schema.ResourceData) e
 	var query string
 	var rows *sql.Rows
 
+	// A NULL ACL is not an empty one: the object has the default privileges of its type, the ones PostgreSQL
+	// checks (acldefault): all the privileges for the owner and, on databases, functions, languages, types and
+	// domains, privileges for PUBLIC. They are read as COALESCE(acl, acldefault(type, owner)); the type of a
+	// sequence is 's' (the relkind 'S' is the type of the foreign servers), the one of any other relation 'r'.
+	// The columns have no default privileges, and a parameter with the default ones has no row in pg_parameter_acl.
+	// Each object comes with whether the role owns it, for grantedPrivilegesMatch. The ACL of an object is exploded
+	// in a LATERAL join, after the objects of the schema and of the type are selected: a NULL ACL gives rows now, and
+	// the objects of the whole database would be exploded at each read.
 	switch objectType {
 	case "database":
 		return readDatabaseRolePrivileges(txn, db, d, roleOID)
@@ -500,19 +512,26 @@ func readRolePrivileges(txn *sql.Tx, db *DBConnection, d *schema.ResourceData) e
 		if drifted, err := readFunctionSignaturesPrivileges(txn, db, d, roleOID); err != nil || drifted {
 			return err
 		}
+		// Only the routines of the object type: the revoke ON ALL FUNCTIONS IN SCHEMA does not change the
+		// procedures, nor ON ALL PROCEDURES the functions (prokind exists since PostgreSQL 11, like the procedures).
+		prokindClause := ""
+		if db.featureSupported(featureProcedure) {
+			switch objectType {
+			case "function":
+				prokindClause = " AND pg_proc.prokind <> 'p'"
+			case "procedure":
+				prokindClause = " AND pg_proc.prokind = 'p'"
+			}
+		}
 		query = `
-SELECT pg_proc.proname, array_remove(array_agg(privilege_type), NULL)
+SELECT pg_proc.proname, array_remove(array_agg(privs.privilege_type), NULL), bool_and(` + ownedByRoleExpr(d, "pg_proc.proowner", "$1") + `)
 FROM pg_proc
 JOIN pg_namespace ON pg_namespace.oid = pg_proc.pronamespace
-LEFT JOIN (
-    select acls.*
-    from (
-             SELECT proname, pronamespace, (aclexplode(proacl)).* FROM pg_proc
-         ) acls
-    WHERE grantee = $1` + grantorClause(d, "") + `
-) privs
-USING (proname, pronamespace)
-      WHERE nspname = $2
+LEFT JOIN LATERAL (
+	SELECT privilege_type FROM aclexplode(COALESCE(pg_proc.proacl, acldefault('f', pg_proc.proowner)))
+	WHERE grantee = $1` + grantorClause(d, "") + `
+) privs ON true
+WHERE nspname = $2` + prokindClause + `
 GROUP BY pg_proc.proname
 `
 		rows, err = txn.Query(
@@ -524,11 +543,13 @@ GROUP BY pg_proc.proname
 
 	case "type", "domain":
 		query = `
-SELECT pg_type.typname, array_remove(array_agg(privs.privilege_type), NULL)
+SELECT pg_type.typname, array_remove(array_agg(privs.privilege_type), NULL), bool_and(` + ownedByRoleExpr(d, "pg_type.typowner", "$1") + `)
 FROM pg_type
 JOIN pg_namespace ON pg_namespace.oid = pg_type.typnamespace
-LEFT JOIN (SELECT oid, (aclexplode(typacl)).* FROM pg_type) privs
-	ON privs.oid = pg_type.oid AND privs.grantee = $1` + grantorClause(d, "privs.") + `
+LEFT JOIN LATERAL (
+	SELECT privilege_type FROM aclexplode(COALESCE(pg_type.typacl, acldefault('T', pg_type.typowner)))
+	WHERE grantee = $1` + grantorClause(d, "") + `
+) privs ON true
 WHERE pg_namespace.nspname = $2 AND pg_type.typname = ANY($3)
 GROUP BY pg_type.oid, pg_type.typname
 `
@@ -536,9 +557,9 @@ GROUP BY pg_type.oid, pg_type.typname
 
 	case "language":
 		query = `
-SELECT pg_language.lanname, array_remove(array_agg(privs.privilege_type), NULL)
+SELECT pg_language.lanname, array_remove(array_agg(privs.privilege_type), NULL), bool_and(` + ownedByRoleExpr(d, "pg_language.lanowner", "$1") + `)
 FROM pg_language
-LEFT JOIN (SELECT lanname, (aclexplode(lanacl)).* FROM pg_language) privs
+LEFT JOIN (SELECT lanname, (aclexplode(COALESCE(lanacl, acldefault('l', lanowner)))).* FROM pg_language) privs
 	ON privs.lanname = pg_language.lanname AND privs.grantee = $1` + grantorClause(d, "privs.") + `
 WHERE pg_language.lanname = ANY($2)
 GROUP BY pg_language.oid, pg_language.lanname
@@ -547,9 +568,9 @@ GROUP BY pg_language.oid, pg_language.lanname
 
 	case "tablespace":
 		query = `
-SELECT pg_tablespace.spcname, array_remove(array_agg(privs.privilege_type), NULL)
+SELECT pg_tablespace.spcname, array_remove(array_agg(privs.privilege_type), NULL), bool_and(` + ownedByRoleExpr(d, "pg_tablespace.spcowner", "$1") + `)
 FROM pg_tablespace
-LEFT JOIN (SELECT spcname, (aclexplode(spcacl)).* FROM pg_tablespace) privs
+LEFT JOIN (SELECT spcname, (aclexplode(COALESCE(spcacl, acldefault('t', spcowner)))).* FROM pg_tablespace) privs
 	ON privs.spcname = pg_tablespace.spcname AND privs.grantee = $1` + grantorClause(d, "privs.") + `
 WHERE pg_tablespace.spcname = ANY($2)
 GROUP BY pg_tablespace.oid, pg_tablespace.spcname
@@ -558,10 +579,12 @@ GROUP BY pg_tablespace.oid, pg_tablespace.spcname
 
 	case "large_object":
 		query = `
-SELECT pg_largeobject_metadata.oid::text, array_remove(array_agg(privs.privilege_type), NULL)
+SELECT pg_largeobject_metadata.oid::text, array_remove(array_agg(privs.privilege_type), NULL), bool_and(` + ownedByRoleExpr(d, "pg_largeobject_metadata.lomowner", "$1") + `)
 FROM pg_largeobject_metadata
-LEFT JOIN (SELECT oid, (aclexplode(lomacl)).* FROM pg_largeobject_metadata) privs
-	ON privs.oid = pg_largeobject_metadata.oid AND privs.grantee = $1` + grantorClause(d, "privs.") + `
+LEFT JOIN LATERAL (
+	SELECT privilege_type FROM aclexplode(COALESCE(pg_largeobject_metadata.lomacl, acldefault('L', pg_largeobject_metadata.lomowner)))
+	WHERE grantee = $1` + grantorClause(d, "") + `
+) privs ON true
 WHERE pg_largeobject_metadata.oid::text = ANY($2)
 GROUP BY pg_largeobject_metadata.oid
 `
@@ -570,7 +593,7 @@ GROUP BY pg_largeobject_metadata.oid
 	case "parameter":
 		// A parameter without privileges has no row in pg_parameter_acl: the parameters are read from the objects.
 		query = `
-SELECT params.name, array_remove(array_agg(privs.privilege_type), NULL)
+SELECT params.name, array_remove(array_agg(privs.privilege_type), NULL), false
 FROM unnest($2::text[]) AS params(name)
 LEFT JOIN (SELECT parname, (aclexplode(paracl)).* FROM pg_parameter_acl) privs
 	ON privs.parname = params.name AND privs.grantee = $1` + grantorClause(d, "privs.") + `
@@ -580,16 +603,13 @@ GROUP BY params.name
 
 	default:
 		query = `
-SELECT pg_class.relname, array_remove(array_agg(privilege_type), NULL)
+SELECT pg_class.relname, array_remove(array_agg(privs.privilege_type), NULL), bool_and(` + ownedByRoleExpr(d, "pg_class.relowner", "$1") + `)
 FROM pg_class
 JOIN pg_namespace ON pg_namespace.oid = pg_class.relnamespace
-LEFT JOIN (
-    SELECT acls.* FROM (
-        SELECT relname, relnamespace, relkind, (aclexplode(relacl)).* FROM pg_class c
-    ) as acls
-    WHERE grantee=$1` + grantorClause(d, "") + `
-) privs
-USING (relname, relnamespace, relkind)
+LEFT JOIN LATERAL (
+	SELECT privilege_type FROM aclexplode(COALESCE(pg_class.relacl, acldefault((CASE WHEN pg_class.relkind = 'S' THEN 's' ELSE 'r' END)::"char", pg_class.relowner)))
+	WHERE grantee = $1` + grantorClause(d, "") + `
+) privs ON true
 WHERE nspname = $2 AND relkind = $3
 GROUP BY pg_class.relname
 `
@@ -610,8 +630,9 @@ GROUP BY pg_class.relname
 	for rows.Next() {
 		var objName string
 		var privileges pq.ByteaArray
+		var owned bool
 
-		if err := rows.Scan(&objName, &privileges); err != nil {
+		if err := rows.Scan(&objName, &privileges, &owned); err != nil {
 			return err
 		}
 
@@ -620,7 +641,7 @@ GROUP BY pg_class.relname
 		}
 
 		privilegesSet := pgArrayToSet(privileges)
-		if !resourcePrivilegesEqual(privilegesSet, db, d) {
+		if !grantedPrivilegesMatch(privilegesSet, owned, db, d) {
 			// If any object doesn't have the same privileges as saved in the state,
 			// we return its privileges to force an update.
 			log.Printf(
@@ -645,6 +666,42 @@ func grantorClause(d *schema.ResourceData, prefix string) string {
 	return fmt.Sprintf(" AND %sgrantor = (SELECT oid FROM pg_roles WHERE rolname = %s)", prefix, pq.QuoteLiteral(grantedBy))
 }
 
+// ownedByRoleExpr returns the SQL condition which is true when the owner of an object (the column owner) is the
+// role of the resource (the parameter role), whose privileges as the owner are compared with grantedPrivilegesMatch.
+// With granted_by, only when it is the owner: another grantor has granted nothing by default.
+func ownedByRoleExpr(d *schema.ResourceData, owner, role string) string {
+	expr := owner + " = " + role
+	if grantedBy := d.Get("granted_by").(string); grantedBy != "" {
+		expr += fmt.Sprintf(" AND EXISTS (SELECT 1 FROM pg_roles WHERE oid = %s AND rolname = %s)", owner, pq.QuoteLiteral(grantedBy))
+	}
+	return "(" + expr + ")"
+}
+
+// grantedPrivilegesMatch compares the privileges which the role holds on an object with the ones of the resource.
+// The owner of an object holds all of its privileges by default (acldefault) and can always grant them to itself
+// again: when the role owns the object, the privileges of the resource have to be held, and the other ones are not
+// a difference. A role which creates its own tables does not make the grant differ at each new table, and the
+// privileges of an owner which GRANT or REVOKE of only some privileges leave in place neither. Without privileges,
+// the resource revokes all of them, from the owner too (REVOKE ALL): the comparison is then exact for the owner too.
+func grantedPrivilegesMatch(granted *schema.Set, owned bool, db *DBConnection, d *schema.ResourceData) bool {
+	privileges := d.Get("privileges").(*schema.Set)
+	if !owned || privileges.Len() == 0 {
+		return resourcePrivilegesEqual(granted, db, d)
+	}
+	for _, p := range privileges.List() {
+		if p == "ALL" {
+			for _, implicit := range allowedPrivilegesForObjectType(d.Get("object_type").(string), db) {
+				if implicit != "ALL" && !granted.Contains(implicit) {
+					return false
+				}
+			}
+		} else if !granted.Contains(p) {
+			return false
+		}
+	}
+	return true
+}
+
 // readFunctionSignaturesPrivileges compares the privileges of the objects of `objects` which are given with
 // their argument types, e.g. f(integer), with the ones of the state. The catalog only knows the bare name of a
 // function, which cannot tell two overloads apart, so each signature is resolved to the OID of exactly one
@@ -652,8 +709,8 @@ func grantorClause(d *schema.ResourceData, prefix string) string {
 // after having set them in the state. The objects given by their name only are read by readRolePrivileges.
 func readFunctionSignaturesPrivileges(txn *sql.Tx, db *DBConnection, d *schema.ResourceData, roleOID uint32) (bool, error) {
 	query := `
-SELECT array_remove(array_agg(privilege_type), NULL)
-FROM (SELECT (aclexplode(proacl)).* FROM pg_proc WHERE oid = $1::oid) AS privileges
+SELECT array_remove(array_agg(privilege_type), NULL), (SELECT ` + ownedByRoleExpr(d, "proowner", "$2") + ` FROM pg_proc WHERE oid = $1::oid)
+FROM (SELECT (aclexplode(COALESCE(proacl, acldefault('f', proowner)))).* FROM pg_proc WHERE oid = $1::oid) AS privileges
 WHERE grantee = $2` + grantorClause(d, "") + `
 `
 	for _, object := range d.Get("objects").(*schema.Set).List() {
@@ -671,11 +728,12 @@ WHERE grantee = $2` + grantorClause(d, "") + `
 		}
 
 		var privileges pq.ByteaArray
-		if err := txn.QueryRow(query, oid, roleOID).Scan(&privileges); err != nil {
+		var owned sql.NullBool
+		if err := txn.QueryRow(query, oid, roleOID).Scan(&privileges, &owned); err != nil {
 			return false, fmt.Errorf("could not read privileges for %s %s: %w", d.Get("object_type"), signature, err)
 		}
 		granted := pgArrayToSet(privileges)
-		if !resourcePrivilegesEqual(granted, db, d) {
+		if !grantedPrivilegesMatch(granted, owned.Bool, db, d) {
 			log.Printf("[DEBUG] %s %s has not the expected privileges %v for role %s", d.Get("object_type"), signature, privileges, d.Get("role"))
 			return true, d.Set("privileges", granted)
 		}
