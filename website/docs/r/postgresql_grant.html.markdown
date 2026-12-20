@@ -61,6 +61,8 @@ resource "postgresql_grant" "read_insert_column" {
 
 Some object types can only be granted by a superuser, or by the owner of the object: `language`, `tablespace` and `parameter` are owned by the superuser, and `foreign_data_wrapper` and `foreign_server` need the privilege to be granted by the owner. The owners of the `type`, `domain` and `large_object` objects are granted to the connected user during the change, when it is not a superuser.
 
+The privileges are read as PostgreSQL checks them. An object whose privileges were never granted nor revoked (its ACL is `NULL`, e.g. a table or a database created after the apply) has the default privileges of its type: all of them for its owner and, for `PUBLIC`, `CONNECT` and `TEMPORARY` on a database, `EXECUTE` on a function or a procedure, and `USAGE` on a language, a type or a domain. A resource for `role = "public"` which revokes them shows a change when an object gets them back, e.g. when it is created again, and the apply revokes them again. When `role` owns an object, only the `privileges` of the resource (with `ALL`, every privilege of the object type) need to be held on it: the other privileges of the owner, which it holds by default and can always grant to itself again, are not a change. With `granted_by`, this is the case only when `granted_by` is the owner; with `privileges = []`, every privilege of the owner is a change. These other privileges are not kept by an apply, though: when one runs, e.g. because another object of the resource changed, the resource revokes privileges on all its objects before it grants its own ones (all of them with an empty `objects`, the ones which were read otherwise), and the owner can lose its other privileges on them.
+
 
 ## Examples
 
