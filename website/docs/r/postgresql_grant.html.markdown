@@ -61,6 +61,8 @@ resource "postgresql_grant" "read_insert_column" {
 
 Some object types can only be granted by a superuser, or by the owner of the object: `language`, `tablespace` and `parameter` are owned by the superuser, and `foreign_data_wrapper` and `foreign_server` need the privilege to be granted by the owner. The owners of the `type`, `domain` and `large_object` objects are granted to the connected user during the change, when it is not a superuser.
 
+The privileges of an object which was dropped outside of Terraform are gone with it. When the resource is destroyed or replaced, the objects, columns, schema, role or database which do not exist anymore are skipped, and the privileges on the other objects are revoked. Any other error is returned. A grant which still lists a dropped object fails with the error of PostgreSQL until the object is removed from `objects` (or `columns`). An object renamed outside of Terraform is missing in the same way: its old name is skipped, and the privileges stay on the object under its new name.
+
 
 ## Examples
 

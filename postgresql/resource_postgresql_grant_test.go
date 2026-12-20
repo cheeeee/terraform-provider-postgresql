@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"regexp"
 	"sort"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 	"github.com/lib/pq"
+	"github.com/lib/pq/pqerror"
 )
 
 func TestCreateGrantQuery(t *testing.T) {
@@ -3612,8 +3614,13 @@ func TestParseFunctionArgumentWithoutQuery(t *testing.T) {
 	}
 }
 
-// fakeDriver is a database/sql driver which fails the statements named by failOn (a prefix of the query).
-type fakeDriver struct{ failOn []string }
+// fakeDriver is a database/sql driver which fails the statements named by failOn (a prefix of the query), and the
+// ones for which errorOf returns an error. It records the statements in executed.
+type fakeDriver struct {
+	failOn   []string
+	errorOf  func(query string) error
+	executed []string
+}
 
 type fakeConn struct{ d *fakeDriver }
 type fakeStmt struct {
@@ -3634,6 +3641,12 @@ func (fakeTx) Rollback() error                { return nil }
 func (s *fakeStmt) Close() error              { return nil }
 func (s *fakeStmt) NumInput() int             { return -1 }
 func (s *fakeStmt) fail() error {
+	s.c.d.executed = append(s.c.d.executed, s.query)
+	if s.c.d.errorOf != nil {
+		if err := s.c.d.errorOf(s.query); err != nil {
+			return err
+		}
+	}
 	for _, prefix := range s.c.d.failOn {
 		if strings.HasPrefix(s.query, prefix) {
 			return errors.New("fake failure of " + prefix)
@@ -3889,4 +3902,877 @@ resource "postgresql_grant" "test" {
 			},
 		},
 	})
+}
+
+// fakeConnector opens the connections of a fakeDriver: a database of the tests needs no registered driver.
+type fakeConnector struct{ d *fakeDriver }
+
+func (c fakeConnector) Connect(context.Context) (driver.Conn, error) { return &fakeConn{c.d}, nil }
+func (c fakeConnector) Driver() driver.Driver                        { return c.d }
+
+// TestRevokeQueriesByObject checks the revoke queries of the objects of a grant taken one by one (its columns for a
+// column grant): there is none for a grant of fewer than two objects, whose revoke query already names one object.
+func TestRevokeQueriesByObject(t *testing.T) {
+	for name, tc := range map[string]struct {
+		attributes map[string]any
+		want       []string
+	}{
+		"tables": {
+			map[string]any{"object_type": "table", "schema": "s", "role": "r", "objects": []any{"t1", "t2", "t3"}, "privileges": []any{"SELECT"}},
+			[]string{`REVOKE SELECT ON TABLE "s"."t1" FROM "r"`, `REVOKE SELECT ON TABLE "s"."t2" FROM "r"`, `REVOKE SELECT ON TABLE "s"."t3" FROM "r"`},
+		},
+		"tables without privileges": {
+			map[string]any{"object_type": "table", "schema": "s", "role": "r", "objects": []any{"t1", "t2"}},
+			[]string{`REVOKE ALL PRIVILEGES ON TABLE "s"."t1" FROM "r"`, `REVOKE ALL PRIVILEGES ON TABLE "s"."t2" FROM "r"`},
+		},
+		"sequences": {
+			map[string]any{"object_type": "sequence", "schema": "s", "role": "r", "objects": []any{"q1", "q2"}, "privileges": []any{"USAGE"}},
+			[]string{`REVOKE USAGE ON SEQUENCE "s"."q1" FROM "r"`, `REVOKE USAGE ON SEQUENCE "s"."q2" FROM "r"`},
+		},
+		"function signatures": {
+			map[string]any{"object_type": "function", "schema": "s", "role": "r", "objects": []any{"f(integer)", "f(text, numeric(10,2))"}, "privileges": []any{"EXECUTE"}},
+			[]string{`REVOKE EXECUTE ON FUNCTION "s"."f"(integer) FROM "r"`, `REVOKE EXECUTE ON FUNCTION "s"."f"(text, numeric(10,2)) FROM "r"`},
+		},
+		"procedures": {
+			map[string]any{"object_type": "procedure", "schema": "s", "role": "r", "objects": []any{"p1", "p2(integer)"}, "privileges": []any{"EXECUTE"}},
+			[]string{`REVOKE EXECUTE ON PROCEDURE "s"."p1" FROM "r"`, `REVOKE EXECUTE ON PROCEDURE "s"."p2"(integer) FROM "r"`},
+		},
+		"routines": {
+			map[string]any{"object_type": "routine", "schema": "s", "role": "r", "objects": []any{"f(integer)", "p(integer)"}, "privileges": []any{"EXECUTE"}},
+			[]string{`REVOKE EXECUTE ON ROUTINE "s"."f"(integer) FROM "r"`, `REVOKE EXECUTE ON ROUTINE "s"."p"(integer) FROM "r"`},
+		},
+		"columns": {
+			map[string]any{"object_type": "column", "schema": "s", "role": "r", "objects": []any{"t"}, "columns": []any{"c1", "c2"}, "privileges": []any{"SELECT"}},
+			[]string{`REVOKE SELECT ("c1") ON TABLE "s"."t" FROM "r"`, `REVOKE SELECT ("c2") ON TABLE "s"."t" FROM "r"`},
+		},
+		"types": {
+			map[string]any{"object_type": "type", "schema": "s", "role": "r", "objects": []any{"ty1", "ty2"}, "privileges": []any{"USAGE"}},
+			[]string{`REVOKE USAGE ON TYPE "s"."ty1" FROM "r"`, `REVOKE USAGE ON TYPE "s"."ty2" FROM "r"`},
+		},
+		"domains": {
+			map[string]any{"object_type": "domain", "schema": "s", "role": "r", "objects": []any{"d1", "d2"}, "privileges": []any{"USAGE"}},
+			[]string{`REVOKE USAGE ON DOMAIN "s"."d1" FROM "r"`, `REVOKE USAGE ON DOMAIN "s"."d2" FROM "r"`},
+		},
+		"languages": {
+			map[string]any{"object_type": "language", "role": "r", "objects": []any{"l1", "l2"}, "privileges": []any{"USAGE"}},
+			[]string{`REVOKE USAGE ON LANGUAGE "l1" FROM "r"`, `REVOKE USAGE ON LANGUAGE "l2" FROM "r"`},
+		},
+		"large objects": {
+			map[string]any{"object_type": "large_object", "role": "r", "objects": []any{"9001", "9002"}, "privileges": []any{"SELECT"}},
+			[]string{`REVOKE SELECT ON LARGE OBJECT 9001 FROM "r"`, `REVOKE SELECT ON LARGE OBJECT 9002 FROM "r"`},
+		},
+		"tablespaces": {
+			map[string]any{"object_type": "tablespace", "role": "r", "objects": []any{"ts1", "ts2"}, "privileges": []any{"CREATE"}},
+			[]string{`REVOKE CREATE ON TABLESPACE "ts1" FROM "r"`, `REVOKE CREATE ON TABLESPACE "ts2" FROM "r"`},
+		},
+		"parameters": {
+			map[string]any{"object_type": "parameter", "role": "r", "objects": []any{"work_mem", "x.y"}, "privileges": []any{"SET"}},
+			[]string{`REVOKE SET ON PARAMETER "work_mem" FROM "r"`, `REVOKE SET ON PARAMETER "x.y" FROM "r"`},
+		},
+		"grantor": {
+			map[string]any{"object_type": "table", "schema": "s", "role": "r", "objects": []any{"t1", "t2"}, "privileges": []any{"SELECT"}, "granted_by": "g"},
+			[]string{`REVOKE SELECT ON TABLE "s"."t1" FROM "r" GRANTED BY "g"`, `REVOKE SELECT ON TABLE "s"."t2" FROM "r" GRANTED BY "g"`},
+		},
+		"a single table":           {map[string]any{"object_type": "table", "schema": "s", "role": "r", "objects": []any{"t1"}, "privileges": []any{"SELECT"}}, nil},
+		"the tables of the schema": {map[string]any{"object_type": "table", "schema": "s", "role": "r", "privileges": []any{"SELECT"}}, nil},
+		"a single column":          {map[string]any{"object_type": "column", "schema": "s", "role": "r", "objects": []any{"t"}, "columns": []any{"c1"}, "privileges": []any{"SELECT"}}, nil},
+		"a database":               {map[string]any{"object_type": "database", "database": "d", "role": "r", "privileges": []any{"CONNECT"}}, nil},
+		"a schema":                 {map[string]any{"object_type": "schema", "schema": "s", "role": "r", "privileges": []any{"USAGE"}}, nil},
+		"a foreign data wrapper":   {map[string]any{"object_type": "foreign_data_wrapper", "role": "r", "objects": []any{"w"}, "privileges": []any{"USAGE"}}, nil},
+		"a foreign server":         {map[string]any{"object_type": "foreign_server", "role": "r", "objects": []any{"srv"}, "privileges": []any{"USAGE"}}, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := schema.TestResourceDataRaw(t, resourcePostgreSQLGrant().Schema, tc.attributes)
+			got := revokeQueriesByObject(d.Get)
+			sort.Strings(got)
+			if strings.Join(got, "\n") != strings.Join(tc.want, "\n") {
+				t.Errorf("revoke queries by object:\n%s\nexpected:\n%s", strings.Join(got, "\n"), strings.Join(tc.want, "\n"))
+			}
+		})
+	}
+}
+
+// testMissingObjects returns the errorOf of a fakeDriver which refuses, with the SQLSTATE of PostgreSQL, the revoke
+// queries which name one of the objects (as written in the query).
+func testMissingObjects(code pqerror.Code, objects ...string) func(string) error {
+	return func(query string) error {
+		if !strings.HasPrefix(query, "REVOKE") {
+			return nil
+		}
+		for _, object := range objects {
+			if strings.Contains(query, object) {
+				return &pq.Error{Severity: "ERROR", Code: code, Message: object + " does not exist"}
+			}
+		}
+		return nil
+	}
+}
+
+// TestRevokeRolePrivilegesMissingObjects revokes the privileges of grants whose objects were dropped outside of
+// Terraform, all or some of them: the statement of all the objects is refused by PostgreSQL, the privileges are then
+// revoked object by object, and only the missing objects are skipped. Any other failure is returned, even when an
+// object is missing too.
+func TestRevokeRolePrivilegesMissingObjects(t *testing.T) {
+	tables := map[string]any{"object_type": "table", "schema": "s", "role": "r", "objects": []any{"t1", "t2", "t3"}, "privileges": []any{"SELECT"}}
+	columns := map[string]any{"object_type": "column", "schema": "s", "role": "r", "objects": []any{"t"}, "columns": []any{"c1", "c2"}, "privileges": []any{"SELECT"}}
+	functions := map[string]any{"object_type": "function", "schema": "s", "role": "r", "objects": []any{"f(integer)", "f(text)"}, "privileges": []any{"EXECUTE"}}
+	allTables := `REVOKE SELECT ON TABLE ` // the statement of the three tables, which are in the order of the set
+
+	// failure is the first error of the statements of the case which are not missing objects
+	failure := func(code pqerror.Code, objects ...string) func(string) error {
+		return func(query string) error {
+			if !strings.HasPrefix(query, "REVOKE") {
+				return nil
+			}
+			for _, object := range objects {
+				if strings.Contains(query, object) {
+					return &pq.Error{Severity: "ERROR", Code: code, Message: "failure on " + object}
+				}
+			}
+			return nil
+		}
+	}
+	both := func(first, second func(string) error) func(string) error {
+		return func(query string) error {
+			if err := first(query); err != nil {
+				return err
+			}
+			return second(query)
+		}
+	}
+
+	for name, tc := range map[string]struct {
+		attributes map[string]any
+		errorOf    func(string) error
+		failOn     []string
+		// revoked are the revoke queries which succeed, attempts the number of revoke queries executed (-1: any)
+		revoked  []string
+		attempts int
+		wantErr  string
+	}{
+		"every object exists": {
+			attributes: tables,
+			revoked:    []string{allTables},
+			attempts:   1,
+		},
+		"one of the tables was dropped": {
+			attributes: tables,
+			errorOf:    testMissingObjects(pqerror.UndefinedTable, `"t2"`),
+			revoked:    []string{`REVOKE SELECT ON TABLE "s"."t1" FROM "r"`, `REVOKE SELECT ON TABLE "s"."t3" FROM "r"`},
+			attempts:   4,
+		},
+		"every table was dropped": {
+			attributes: tables,
+			errorOf:    testMissingObjects(pqerror.UndefinedTable, `"t1"`, `"t2"`, `"t3"`),
+			attempts:   4,
+		},
+		"the only table was dropped": {
+			attributes: map[string]any{"object_type": "table", "schema": "s", "role": "r", "objects": []any{"t1"}, "privileges": []any{"SELECT"}},
+			errorOf:    testMissingObjects(pqerror.UndefinedTable, `"t1"`),
+			attempts:   1,
+		},
+		"the schema of the tables was dropped": {
+			attributes: map[string]any{"object_type": "table", "schema": "s", "role": "r", "privileges": []any{"SELECT"}},
+			errorOf:    testMissingObjects(pqerror.InvalidSchemaName, `"s"`),
+			attempts:   1,
+		},
+		"a column was dropped": {
+			attributes: columns,
+			errorOf:    testMissingObjects(pqerror.UndefinedColumn, `"c1"`),
+			revoked:    []string{`REVOKE SELECT ("c2") ON TABLE "s"."t" FROM "r"`},
+			attempts:   3,
+		},
+		"the table of the columns was dropped": {
+			attributes: columns,
+			errorOf:    testMissingObjects(pqerror.UndefinedTable, `"t"`),
+			attempts:   3,
+		},
+		"an overload of the function was dropped": {
+			attributes: functions,
+			errorOf:    testMissingObjects(pqerror.UndefinedFunction, `"f"(integer)`),
+			revoked:    []string{`REVOKE EXECUTE ON FUNCTION "s"."f"(text) FROM "r"`},
+			attempts:   3,
+		},
+		"a type was dropped": {
+			attributes: map[string]any{"object_type": "type", "schema": "s", "role": "r", "objects": []any{"ty1", "ty2"}, "privileges": []any{"USAGE"}},
+			errorOf:    testMissingObjects(pqerror.UndefinedObject, `"ty1"`),
+			revoked:    []string{`REVOKE USAGE ON TYPE "s"."ty2" FROM "r"`},
+			attempts:   3,
+		},
+		"a large object was unlinked": {
+			attributes: map[string]any{"object_type": "large_object", "role": "r", "objects": []any{"9001", "9002"}, "privileges": []any{"SELECT"}},
+			errorOf:    testMissingObjects(pqerror.UndefinedObject, `9001`),
+			revoked:    []string{`REVOKE SELECT ON LARGE OBJECT 9002 FROM "r"`},
+			attempts:   3,
+		},
+		"permission denied": {
+			attributes: tables,
+			errorOf:    failure(pqerror.InsufficientPrivilege, `"t1"`),
+			attempts:   1,
+			wantErr:    "failure on \"t1\"",
+		},
+		"syntax error": {
+			attributes: tables,
+			errorOf:    failure(pqerror.SyntaxError, `"t1"`),
+			attempts:   1,
+			wantErr:    "failure on \"t1\"",
+		},
+		"permission denied on a table which exists, after a table which was dropped": {
+			attributes: tables,
+			errorOf:    both(testMissingObjects(pqerror.UndefinedTable, `"t2"`), failure(pqerror.InsufficientPrivilege, `"t3"`)),
+			attempts:   -1,
+			wantErr:    "failure on \"t3\"",
+		},
+		"invalid privilege on a table which exists, after a table which was dropped": {
+			attributes: tables,
+			errorOf:    both(testMissingObjects(pqerror.UndefinedTable, `"t2"`), failure(pqerror.InvalidGrantOperation, `"t1"`)),
+			attempts:   -1,
+			wantErr:    "failure on \"t1\"",
+		},
+		"lost connection": {
+			attributes: tables,
+			errorOf: func(query string) error {
+				if strings.HasPrefix(query, "REVOKE") {
+					return errors.New("read tcp: connection reset by peer")
+				}
+				return nil
+			},
+			attempts: 1,
+			wantErr:  "connection reset by peer",
+		},
+		"the savepoint cannot be created": {
+			attributes: tables,
+			failOn:     []string{"SAVEPOINT"},
+			wantErr:    "could not create the savepoint",
+		},
+		"the savepoint cannot be released": {
+			attributes: tables,
+			failOn:     []string{"RELEASE"},
+			attempts:   1,
+			revoked:    []string{allTables},
+			wantErr:    "could not release the savepoint",
+		},
+		"the savepoint cannot be rolled back": {
+			attributes: tables,
+			errorOf:    testMissingObjects(pqerror.UndefinedTable, `"t2"`),
+			failOn:     []string{"ROLLBACK TO SAVEPOINT"},
+			attempts:   1,
+			wantErr:    "could not roll back the revoke query",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var revoked []string
+			attempts := 0
+			drv := &fakeDriver{failOn: tc.failOn}
+			drv.errorOf = func(query string) error {
+				if !strings.HasPrefix(query, "REVOKE") {
+					return nil
+				}
+				attempts++
+				if tc.errorOf != nil {
+					if err := tc.errorOf(query); err != nil {
+						return err
+					}
+				}
+				revoked = append(revoked, query)
+				return nil
+			}
+			db := sql.OpenDB(fakeConnector{drv})
+			defer func() { _ = db.Close() }()
+			txn, err := db.Begin()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = txn.Rollback() }()
+
+			d := schema.TestResourceDataRaw(t, resourcePostgreSQLGrant().Schema, tc.attributes)
+			err = revokeRolePrivileges(txn, d, false)
+			switch {
+			case tc.wantErr == "" && err != nil:
+				t.Fatalf("revokeRolePrivileges: %v", err)
+			case tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)):
+				t.Fatalf("revokeRolePrivileges returned %v, expected an error with %q", err, tc.wantErr)
+			}
+
+			if tc.wantErr == "" {
+				opened, released := 0, 0
+				for _, statement := range drv.executed {
+					switch statement {
+					case "SAVEPOINT tfpg_revoke":
+						opened++
+					case "RELEASE SAVEPOINT tfpg_revoke":
+						released++
+					}
+				}
+				if opened != released {
+					t.Errorf("%d savepoints were created, %d released:\n%s", opened, released, strings.Join(drv.executed, "\n"))
+				}
+			}
+			if tc.attempts >= 0 && attempts != tc.attempts {
+				t.Errorf("%d revoke queries were executed, expected %d:\n%s", attempts, tc.attempts, strings.Join(drv.executed, "\n"))
+			}
+			if tc.attempts < 0 {
+				return
+			}
+			sort.Strings(revoked)
+			for i := range revoked {
+				if len(tc.revoked) == 1 && tc.revoked[0] == allTables && strings.HasPrefix(revoked[i], allTables) &&
+					strings.Count(revoked[i], `"s".`) == 3 {
+					revoked[i] = allTables
+				}
+			}
+			if strings.Join(revoked, "\n") != strings.Join(tc.revoked, "\n") {
+				t.Errorf("revoked:\n%s\nexpected:\n%s\nstatements:\n%s", strings.Join(revoked, "\n"), strings.Join(tc.revoked, "\n"), strings.Join(drv.executed, "\n"))
+			}
+		})
+	}
+}
+
+// TestExecRevokeQuerySavepoints checks the statements around a revoke query: the savepoint is released after a
+// success, rolled back then released when an object is missing (the transaction goes on, without a savepoint left
+// open), and left to the rollback of the transaction after another failure.
+func TestExecRevokeQuerySavepoints(t *testing.T) {
+	missingThenReleased := []string{"SAVEPOINT tfpg_revoke", "REVOKE x", "ROLLBACK TO SAVEPOINT tfpg_revoke", "RELEASE SAVEPOINT tfpg_revoke"}
+	for name, tc := range map[string]struct {
+		err         error
+		failOn      []string
+		wantMissing bool
+		wantErr     bool
+		want        []string
+	}{
+		"success":                {err: nil, want: []string{"SAVEPOINT tfpg_revoke", "REVOKE x", "RELEASE SAVEPOINT tfpg_revoke"}},
+		"missing object":         {err: &pq.Error{Code: pqerror.UndefinedTable}, wantMissing: true, want: missingThenReleased},
+		"wrapped missing object": {err: fmt.Errorf("wrapped: %w", &pq.Error{Code: pqerror.UndefinedFunction}), wantMissing: true, want: missingThenReleased},
+		"missing object, the savepoint cannot be released": {
+			err: &pq.Error{Code: pqerror.UndefinedObject}, failOn: []string{"RELEASE"}, wantErr: true, want: missingThenReleased,
+		},
+		"wrong object type":       {err: &pq.Error{Code: pqerror.WrongObjectType}, wantErr: true, want: []string{"SAVEPOINT tfpg_revoke", "REVOKE x"}},
+		"ambiguous function":      {err: &pq.Error{Code: pqerror.AmbiguousFunction}, wantErr: true, want: []string{"SAVEPOINT tfpg_revoke", "REVOKE x"}},
+		"dependent privileges":    {err: &pq.Error{Code: pqerror.DependentPrivilegeDescriptorsStillExist}, wantErr: true, want: []string{"SAVEPOINT tfpg_revoke", "REVOKE x"}},
+		"connection failure":      {err: &pq.Error{Code: pqerror.ConnectionFailure}, wantErr: true, want: []string{"SAVEPOINT tfpg_revoke", "REVOKE x"}},
+		"error which is not a pq": {err: errors.New("relation does not exist"), wantErr: true, want: []string{"SAVEPOINT tfpg_revoke", "REVOKE x"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			drv := &fakeDriver{failOn: tc.failOn, errorOf: func(query string) error {
+				if query == "REVOKE x" {
+					return tc.err
+				}
+				return nil
+			}}
+			db := sql.OpenDB(fakeConnector{drv})
+			defer func() { _ = db.Close() }()
+			txn, err := db.Begin()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = txn.Rollback() }()
+
+			missing, err := execRevokeQuery(txn, "REVOKE x")
+			if missing != tc.wantMissing || (err != nil) != tc.wantErr {
+				t.Errorf("execRevokeQuery = %v, %v, expected missing %v and an error: %v", missing, err, tc.wantMissing, tc.wantErr)
+			}
+			if tc.wantErr && tc.failOn == nil && !errors.Is(err, tc.err) {
+				t.Errorf("the error %v does not wrap the one of the query %v", err, tc.err)
+			}
+			if strings.Join(drv.executed, "\n") != strings.Join(tc.want, "\n") {
+				t.Errorf("statements:\n%s\nexpected:\n%s", strings.Join(drv.executed, "\n"), strings.Join(tc.want, "\n"))
+			}
+		})
+	}
+}
+
+// testRoleACL returns the privileges of the role in the ACL of an object, sorted and separated by commas, with a *
+// for the ones which have the grant option. The object is written as its OID type reads it (regclass for a table
+// or a sequence, regprocedure for a function, regtype for a type, the number of a large object), or
+// schema.table.column for a column.
+func testRoleACL(t *testing.T, role, objectType, object string) (string, error) {
+	args := []any{role, object}
+	var from string
+	switch objectType {
+	case "table", "sequence":
+		from = "pg_class o, aclexplode(o.relacl) a WHERE o.oid = $2::regclass"
+	case "column":
+		dot := strings.LastIndex(object, ".")
+		from = "pg_attribute o, aclexplode(o.attacl) a WHERE o.attrelid = $2::regclass AND o.attname = $3"
+		args = []any{role, object[:dot], object[dot+1:]}
+	case "function", "procedure", "routine":
+		from = "pg_proc o, aclexplode(o.proacl) a WHERE o.oid = $2::regprocedure"
+	case "type", "domain":
+		from = "pg_type o, aclexplode(o.typacl) a WHERE o.oid = $2::regtype"
+	case "large_object":
+		from = "pg_largeobject_metadata o, aclexplode(o.lomacl) a WHERE o.oid = $2::oid"
+	default:
+		return "", fmt.Errorf("no ACL query for the object type %s", objectType)
+	}
+
+	db, err := sql.Open("postgres", testPostgresDSN(t))
+	if err != nil {
+		return "", err
+	}
+	defer closeDB(t, db)
+	var privileges string
+	query := `SELECT coalesce(string_agg(a.privilege_type || CASE WHEN a.is_grantable THEN '*' ELSE '' END, ',' ORDER BY a.privilege_type), '')
+FROM ` + from + ` AND a.grantee = (SELECT oid FROM pg_roles WHERE rolname = $1)`
+	if err := db.QueryRow(query, args...).Scan(&privileges); err != nil {
+		return "", fmt.Errorf("could not read the privileges of %s on %s %s: %w", role, objectType, object, err)
+	}
+	return privileges, nil
+}
+
+// testCheckRoleACL checks the privileges of the role on objects of a type (see testRoleACL).
+func testCheckRoleACL(t *testing.T, role, objectType, want string, objects ...string) resource.TestCheckFunc {
+	return func(*terraform.State) error {
+		for _, object := range objects {
+			got, err := testRoleACL(t, role, objectType, object)
+			if err != nil {
+				return err
+			}
+			if got != want {
+				return fmt.Errorf("the privileges of %s on %s %s are %q, expected %q", role, objectType, object, got, want)
+			}
+		}
+		return nil
+	}
+}
+
+// TestAccPostgresqlGrantObjectsDroppedOutside drops objects of a grant outside of Terraform (upstream issue 362):
+//   - one of three objects, while the privileges of the grant are changed in place: the GRANT fails with the error of
+//     PostgreSQL about the missing object (not of the revoke which precedes it), and the transaction is rolled back;
+//   - then the grant is replaced by a grant of the two others without the grant option: the replacement succeeds,
+//     the two objects have the privileges of the new grant;
+//   - one of these two objects, while the grant is removed: the privileges on the last one are revoked;
+//   - the only object of a grant, which is then removed.
+//
+// The objects are tables, sequences, overloads of a function given with their signature, and types.
+func TestAccPostgresqlGrantObjectsDroppedOutside(t *testing.T) {
+	skipIfNotAcc(t)
+
+	const schemaName = "test_dropped_schema"
+	cases := []struct {
+		objectType string
+		privileges string
+		acl        string
+		// other privileges, for a change in place, and the error of the GRANT on the first object once dropped
+		updated string
+		missing string
+		objects [3]string
+		create  string // %s: the object
+		drop    string
+	}{
+		{"table", `["SELECT", "INSERT"]`, "INSERT,SELECT",
+			`["SELECT"]`, `Error: pq: relation "test_dropped_schema\.t1" does not exist`, [3]string{"t1", "t2", "t3"},
+			"CREATE TABLE test_dropped_schema.%s (a int)", "DROP TABLE test_dropped_schema.%s"},
+		{"sequence", `["USAGE", "SELECT"]`, "SELECT,USAGE",
+			`["USAGE"]`, `Error: pq: relation "test_dropped_schema\.q1" does not exist`, [3]string{"q1", "q2", "q3"},
+			"CREATE SEQUENCE test_dropped_schema.%s", "DROP SEQUENCE test_dropped_schema.%s"},
+		{"function", `["EXECUTE"]`, "EXECUTE",
+			`["ALL"]`, `Error: pq: function test_dropped_schema\.f\(integer\) does not exist`, [3]string{"f(integer)", "f(text)", "g(integer)"},
+			"CREATE FUNCTION test_dropped_schema.%s RETURNS int LANGUAGE sql AS 'SELECT 1'", "DROP FUNCTION test_dropped_schema.%s"},
+		{"type", `["USAGE"]`, "USAGE",
+			`["ALL"]`, `Error: pq: type "test_dropped_schema\.ty1" does not exist`, [3]string{"ty1", "ty2", "ty3"},
+			"CREATE TYPE test_dropped_schema.%s AS ENUM ('a')", "DROP TYPE test_dropped_schema.%s"},
+	}
+
+	for _, c := range cases {
+		t.Run(c.objectType, func(t *testing.T) {
+			dsn := testPostgresDSN(t)
+			dbExecute(t, dsn, "DROP SCHEMA IF EXISTS "+schemaName+" CASCADE")
+			dbExecute(t, dsn, "CREATE SCHEMA "+schemaName)
+			defer dbExecute(t, dsn, "DROP SCHEMA IF EXISTS "+schemaName+" CASCADE")
+			for _, object := range c.objects {
+				dbExecute(t, dsn, fmt.Sprintf(c.create, object))
+			}
+			drop := func(object string) func() {
+				return func() { dbExecute(t, dsn, fmt.Sprintf(c.drop, object)) }
+			}
+
+			grant := func(withOption bool, privileges string, objects ...string) string {
+				quoted := make([]string, len(objects))
+				for i, object := range objects {
+					quoted[i] = fmt.Sprintf("%q", object)
+				}
+				return testRoleOnlyConfig() + fmt.Sprintf(`
+resource "postgresql_grant" "test" {
+  database          = "postgres"
+  role              = postgresql_role.test.name
+  schema            = %q
+  object_type       = %q
+  objects           = [%s]
+  privileges        = %s
+  with_grant_option = %t
+}
+`, schemaName, c.objectType, strings.Join(quoted, ", "), privileges, withOption)
+			}
+			acl := func(want string, objects ...string) resource.TestCheckFunc {
+				qualified := make([]string, len(objects))
+				for i, object := range objects {
+					qualified[i] = schemaName + "." + object
+				}
+				return testCheckRoleACL(t, "test_grant_role", c.objectType, want, qualified...)
+			}
+			withOption := strings.ReplaceAll(c.acl, ",", "*,") + "*"
+			o1, o2, o3 := c.objects[0], c.objects[1], c.objects[2]
+			// The revoke of the failed change in place was rolled back with its GRANT
+			rolledBack := func() {
+				if err := acl(withOption, o2, o3)(nil); err != nil {
+					t.Errorf("the change in place which failed was not rolled back: %v", err)
+				}
+			}
+
+			resource.Test(t, resource.TestCase{
+				PreCheck: func() {
+					testAccPreCheck(t)
+					testCheckCompatibleVersion(t, featurePrivileges)
+				},
+				Providers: testAccProviders,
+				Steps: []resource.TestStep{
+					{Config: grant(true, c.privileges, o1, o2, o3), Check: acl(withOption, o1, o2, o3)},
+					{PreConfig: drop(o1), Config: grant(true, c.updated, o1, o2, o3), ExpectError: regexp.MustCompile(c.missing)},
+					{PreConfig: rolledBack, Config: grant(false, c.privileges, o2, o3), Check: acl(c.acl, o2, o3)},
+					{PreConfig: drop(o2), Config: testRoleOnlyConfig(), Check: acl("", o3)},
+					{Config: grant(false, c.privileges, o3), Check: acl(c.acl, o3)},
+					{PreConfig: drop(o3), Config: testRoleOnlyConfig()},
+				},
+			})
+		})
+	}
+}
+
+// TestAccPostgresqlGrantColumnsDroppedOutside drops, outside of Terraform, a column of a column grant, or its table,
+// then removes the grant: the privileges on the other columns are revoked.
+func TestAccPostgresqlGrantColumnsDroppedOutside(t *testing.T) {
+	skipIfNotAcc(t)
+
+	config := testRoleOnlyConfig() + `
+resource "postgresql_grant" "test" {
+  database    = "postgres"
+  role        = postgresql_role.test.name
+  schema      = "test_dropped_schema"
+  object_type = "column"
+  objects     = ["t"]
+  columns     = ["c1", "c2", "c3"]
+  privileges  = ["SELECT"]
+}
+`
+	for _, c := range []struct {
+		name string
+		drop string
+		// the columns which still exist
+		remaining []string
+	}{
+		{"column", "ALTER TABLE test_dropped_schema.t DROP COLUMN c1", []string{"c2", "c3"}},
+		{"table", "DROP TABLE test_dropped_schema.t", nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			columns := func(want string, names ...string) resource.TestCheckFunc {
+				qualified := make([]string, len(names))
+				for i, name := range names {
+					qualified[i] = "test_dropped_schema.t." + name
+				}
+				return testCheckRoleACL(t, "test_grant_role", "column", want, qualified...)
+			}
+			dsn := testPostgresDSN(t)
+			dbExecute(t, dsn, "DROP SCHEMA IF EXISTS test_dropped_schema CASCADE")
+			dbExecute(t, dsn, "CREATE SCHEMA test_dropped_schema")
+			defer dbExecute(t, dsn, "DROP SCHEMA IF EXISTS test_dropped_schema CASCADE")
+			dbExecute(t, dsn, "CREATE TABLE test_dropped_schema.t (c1 int, c2 int, c3 int)")
+
+			resource.Test(t, resource.TestCase{
+				PreCheck: func() {
+					testAccPreCheck(t)
+					testCheckCompatibleVersion(t, featurePrivileges)
+				},
+				Providers: testAccProviders,
+				Steps: []resource.TestStep{
+					{Config: config, Check: columns("SELECT", "c1", "c2", "c3")},
+					{PreConfig: func() { dbExecute(t, dsn, c.drop) }, Config: testRoleOnlyConfig(), Check: columns("", c.remaining...)},
+				},
+			})
+		})
+	}
+}
+
+// testMissingGrant returns the attributes of a grant of the role test_missing_role in the schema
+// test_missing_schema of the database postgres, with the given ones.
+func testMissingGrant(attributes map[string]any) map[string]any {
+	grant := map[string]any{"database": "postgres", "role": "test_missing_role", "schema": "test_missing_schema"}
+	maps.Copy(grant, attributes)
+	return grant
+}
+
+// testMissingObjectsSetup creates the role test_missing_role and, for each test, the schema test_missing_schema; it
+// returns a connection of the provider.
+func testMissingObjectsSetup(t *testing.T) *DBConnection {
+	t.Helper()
+	skipIfNotAcc(t)
+	testAccPreCheck(t)
+	testCheckCompatibleVersion(t, featurePrivileges)
+
+	dsn := testPostgresDSN(t)
+	dbExecute(t, dsn, "DROP SCHEMA IF EXISTS test_missing_schema CASCADE")
+	dbExecute(t, dsn, "DROP ROLE IF EXISTS test_missing_role")
+	dbExecute(t, dsn, "CREATE ROLE test_missing_role")
+	t.Cleanup(func() { dbExecute(t, dsn, "DROP ROLE IF EXISTS test_missing_role") })
+
+	conn, err := testAccProvider.Meta().(*Client).Connect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return conn
+}
+
+// testMissingObject is an object of a grant which still exists, for testRoleACL.
+type testMissingObject struct{ objectType, object string }
+
+// TestAccPostgresqlGrantDeleteMissingObjects deletes grants whose state names objects which were dropped outside of
+// Terraform, as `terraform destroy -refresh=false` does: for every object type, the deletion succeeds and the
+// privileges on the objects of the grant which still exist are revoked. "gone" objects do not exist.
+func TestAccPostgresqlGrantDeleteMissingObjects(t *testing.T) {
+	conn := testMissingObjectsSetup(t)
+	dsn := testPostgresDSN(t)
+	version := testServerVersionNum(t)
+
+	const unlinkLargeObjects = "DO $$ BEGIN PERFORM lo_unlink(oid) FROM pg_largeobject_metadata WHERE oid IN (9301, 9302); END $$"
+	cases := []struct {
+		name       string
+		minVersion int
+		attributes map[string]any
+		setup      []string // creates and grants the objects which still exist, after the creation of test_missing_schema
+		teardown   []string
+		existing   []testMissingObject
+	}{
+		{
+			name:       "tables",
+			attributes: testMissingGrant(map[string]any{"object_type": "table", "objects": []any{"gone_t", "ok_t"}, "privileges": []any{"SELECT", "INSERT"}}),
+			setup:      []string{"CREATE TABLE test_missing_schema.ok_t (a int)", "GRANT SELECT, INSERT ON test_missing_schema.ok_t TO test_missing_role WITH GRANT OPTION"},
+			existing:   []testMissingObject{{"table", "test_missing_schema.ok_t"}},
+		},
+		{
+			name:       "tables without privileges in the state",
+			attributes: testMissingGrant(map[string]any{"object_type": "table", "objects": []any{"gone_t", "ok_t"}}),
+			setup:      []string{"CREATE TABLE test_missing_schema.ok_t (a int)", "GRANT SELECT ON test_missing_schema.ok_t TO test_missing_role"},
+			existing:   []testMissingObject{{"table", "test_missing_schema.ok_t"}},
+		},
+		{
+			name:       "sequences",
+			attributes: testMissingGrant(map[string]any{"object_type": "sequence", "objects": []any{"gone_q", "ok_q"}, "privileges": []any{"USAGE", "SELECT"}}),
+			setup:      []string{"CREATE SEQUENCE test_missing_schema.ok_q", "GRANT USAGE, SELECT ON SEQUENCE test_missing_schema.ok_q TO test_missing_role"},
+			existing:   []testMissingObject{{"sequence", "test_missing_schema.ok_q"}},
+		},
+		{
+			name:       "the tables of a schema which was dropped",
+			attributes: testMissingGrant(map[string]any{"object_type": "table", "schema": "test_missing_gone_schema", "privileges": []any{"SELECT"}}),
+		},
+		{
+			name:       "a schema which was dropped",
+			attributes: testMissingGrant(map[string]any{"object_type": "schema", "schema": "test_missing_gone_schema", "privileges": []any{"USAGE"}}),
+		},
+		{
+			name:       "a column which was dropped",
+			attributes: testMissingGrant(map[string]any{"object_type": "column", "objects": []any{"ok_t"}, "columns": []any{"gone_c", "ok_c"}, "privileges": []any{"SELECT"}}),
+			setup:      []string{"CREATE TABLE test_missing_schema.ok_t (ok_c int)", "GRANT SELECT (ok_c) ON test_missing_schema.ok_t TO test_missing_role"},
+			existing:   []testMissingObject{{"column", "test_missing_schema.ok_t.ok_c"}},
+		},
+		{
+			name:       "the table of columns",
+			attributes: testMissingGrant(map[string]any{"object_type": "column", "objects": []any{"gone_t"}, "columns": []any{"c1", "c2"}, "privileges": []any{"SELECT"}}),
+		},
+		{
+			name:       "functions given by their name",
+			attributes: testMissingGrant(map[string]any{"object_type": "function", "objects": []any{"gone_f", "ok_f"}, "privileges": []any{"EXECUTE"}}),
+			setup: []string{
+				"CREATE FUNCTION test_missing_schema.ok_f() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+				"GRANT EXECUTE ON FUNCTION test_missing_schema.ok_f() TO test_missing_role",
+			},
+			existing: []testMissingObject{{"function", "test_missing_schema.ok_f()"}},
+		},
+		{
+			name:       "an overload of a function given with its signature",
+			attributes: testMissingGrant(map[string]any{"object_type": "function", "objects": []any{"ok_f(integer)", "ok_f(text)"}, "privileges": []any{"EXECUTE"}}),
+			setup: []string{
+				"CREATE FUNCTION test_missing_schema.ok_f(text) RETURNS int LANGUAGE sql AS 'SELECT 1'",
+				"GRANT EXECUTE ON FUNCTION test_missing_schema.ok_f(text) TO test_missing_role",
+			},
+			existing: []testMissingObject{{"function", "test_missing_schema.ok_f(text)"}},
+		},
+		{
+			name: "a function whose argument type was dropped",
+			attributes: testMissingGrant(map[string]any{
+				"object_type": "function", "objects": []any{"gone_f(test_missing_schema.gone_type)", "ok_f(integer)"}, "privileges": []any{"EXECUTE"},
+			}),
+			setup: []string{
+				"CREATE FUNCTION test_missing_schema.ok_f(integer) RETURNS int LANGUAGE sql AS 'SELECT 1'",
+				"GRANT EXECUTE ON FUNCTION test_missing_schema.ok_f(integer) TO test_missing_role",
+			},
+			existing: []testMissingObject{{"function", "test_missing_schema.ok_f(integer)"}},
+		},
+		{
+			name:       "procedures",
+			minVersion: 110000,
+			attributes: testMissingGrant(map[string]any{"object_type": "procedure", "objects": []any{"gone_p(integer)", "ok_p(integer)"}, "privileges": []any{"EXECUTE"}}),
+			setup: []string{
+				"CREATE PROCEDURE test_missing_schema.ok_p(integer) LANGUAGE sql AS 'SELECT 1'",
+				"GRANT EXECUTE ON PROCEDURE test_missing_schema.ok_p(integer) TO test_missing_role",
+			},
+			existing: []testMissingObject{{"procedure", "test_missing_schema.ok_p(integer)"}},
+		},
+		{
+			name:       "routines",
+			minVersion: 110000,
+			attributes: testMissingGrant(map[string]any{"object_type": "routine", "objects": []any{"gone_r(integer)", "ok_p(integer)", "ok_f(integer)"}, "privileges": []any{"EXECUTE"}}),
+			setup: []string{
+				"CREATE PROCEDURE test_missing_schema.ok_p(integer) LANGUAGE sql AS 'SELECT 1'",
+				"CREATE FUNCTION test_missing_schema.ok_f(integer) RETURNS int LANGUAGE sql AS 'SELECT 1'",
+				"GRANT EXECUTE ON ROUTINE test_missing_schema.ok_p(integer), test_missing_schema.ok_f(integer) TO test_missing_role",
+			},
+			existing: []testMissingObject{{"routine", "test_missing_schema.ok_p(integer)"}, {"routine", "test_missing_schema.ok_f(integer)"}},
+		},
+		{
+			name:       "types",
+			attributes: testMissingGrant(map[string]any{"object_type": "type", "objects": []any{"gone_ty", "ok_ty"}, "privileges": []any{"USAGE"}}),
+			setup:      []string{"CREATE TYPE test_missing_schema.ok_ty AS ENUM ('a')", "GRANT USAGE ON TYPE test_missing_schema.ok_ty TO test_missing_role"},
+			existing:   []testMissingObject{{"type", "test_missing_schema.ok_ty"}},
+		},
+		{
+			name:       "domains",
+			attributes: testMissingGrant(map[string]any{"object_type": "domain", "objects": []any{"gone_do", "ok_do"}, "privileges": []any{"USAGE"}}),
+			setup:      []string{"CREATE DOMAIN test_missing_schema.ok_do AS int", "GRANT USAGE ON DOMAIN test_missing_schema.ok_do TO test_missing_role"},
+			existing:   []testMissingObject{{"domain", "test_missing_schema.ok_do"}},
+		},
+		{
+			name:       "large objects",
+			attributes: testMissingGrant(map[string]any{"object_type": "large_object", "objects": []any{"9302", "9301"}, "privileges": []any{"SELECT", "UPDATE"}}),
+			setup:      []string{unlinkLargeObjects, "SELECT lo_create(9301)", "GRANT SELECT, UPDATE ON LARGE OBJECT 9301 TO test_missing_role"},
+			teardown:   []string{unlinkLargeObjects},
+			existing:   []testMissingObject{{"large_object", "9301"}},
+		},
+		{
+			name:       "a language",
+			attributes: testMissingGrant(map[string]any{"object_type": "language", "objects": []any{"test_missing_language"}, "privileges": []any{"USAGE"}}),
+		},
+		{
+			name:       "a tablespace",
+			attributes: testMissingGrant(map[string]any{"object_type": "tablespace", "objects": []any{"test_missing_tablespace"}, "privileges": []any{"CREATE"}}),
+		},
+		{
+			name:       "a foreign data wrapper",
+			attributes: testMissingGrant(map[string]any{"object_type": "foreign_data_wrapper", "objects": []any{"test_missing_fdw"}, "privileges": []any{"USAGE"}}),
+		},
+		{
+			name:       "a foreign server",
+			attributes: testMissingGrant(map[string]any{"object_type": "foreign_server", "objects": []any{"test_missing_server"}, "privileges": []any{"USAGE"}}),
+		},
+		{
+			name:       "a parameter",
+			minVersion: 150000,
+			attributes: testMissingGrant(map[string]any{"object_type": "parameter", "objects": []any{"test_missing.parameter"}, "privileges": []any{"SET"}}),
+		},
+		{
+			name:       "a role which was dropped",
+			attributes: testMissingGrant(map[string]any{"role": "test_missing_gone_role", "object_type": "table", "objects": []any{"ok_t"}, "privileges": []any{"SELECT"}}),
+			setup:      []string{"CREATE TABLE test_missing_schema.ok_t (a int)"},
+		},
+		{
+			name:       "a database which was dropped",
+			attributes: testMissingGrant(map[string]any{"database": "test_missing_gone_database", "object_type": "database", "privileges": []any{"CONNECT"}}),
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if version < c.minVersion {
+				t.Skipf("needs PostgreSQL %d or above", c.minVersion/10000)
+			}
+			dbExecute(t, dsn, "CREATE SCHEMA test_missing_schema")
+			defer dbExecute(t, dsn, "DROP SCHEMA IF EXISTS test_missing_schema CASCADE")
+			for _, statement := range c.setup {
+				dbExecute(t, dsn, statement)
+			}
+			defer func() {
+				for _, statement := range c.teardown {
+					dbExecute(t, dsn, statement)
+				}
+			}()
+			for _, e := range c.existing {
+				if acl, err := testRoleACL(t, "test_missing_role", e.objectType, e.object); err != nil || acl == "" {
+					t.Fatalf("the setup did not grant %s %s: %q, %v", e.objectType, e.object, acl, err)
+				}
+			}
+
+			d := schema.TestResourceDataRaw(t, resourcePostgreSQLGrant().Schema, c.attributes)
+			d.SetId(generateGrantID(d))
+			if err := resourcePostgreSQLGrantDelete(conn, d); err != nil {
+				t.Fatalf("the grant is not deleted: %v", err)
+			}
+			for _, e := range c.existing {
+				if err := testCheckRoleACL(t, "test_missing_role", e.objectType, "", e.object)(nil); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+}
+
+// TestAccPostgresqlGrantMissingObjectsErrors checks that only the objects which do not exist are tolerated: another
+// error of PostgreSQL is returned, even when an object of the grant is missing too, and nothing is revoked then. A
+// grant on an object which does not exist fails with the error of the GRANT.
+func TestAccPostgresqlGrantMissingObjectsErrors(t *testing.T) {
+	conn := testMissingObjectsSetup(t)
+	dsn := testPostgresDSN(t)
+
+	cases := []struct {
+		name       string
+		create     bool
+		attributes map[string]any
+		wantErr    string
+	}{
+		{
+			name:       "a privilege which tables do not have",
+			attributes: testMissingGrant(map[string]any{"object_type": "table", "objects": []any{"gone_t", "ok_t"}, "privileges": []any{"USAGE"}}),
+			wantErr:    `invalid privilege type USAGE for table`,
+		},
+		{
+			name:       "a privilege which does not exist",
+			attributes: testMissingGrant(map[string]any{"object_type": "table", "objects": []any{"gone_t", "ok_t"}, "privileges": []any{"NO_SUCH_PRIVILEGE"}}),
+			wantErr:    `(?i)unrecognized privilege type "no_such_privilege"`,
+		},
+		{
+			// (PostgreSQL looks for the objects before it checks the privileges: the REVOKE of a missing object alone
+			// is refused because the object is missing)
+			name:       "a privilege which functions do not have",
+			attributes: testMissingGrant(map[string]any{"object_type": "function", "objects": []any{"gone_f(integer)", "ok_f(integer)"}, "privileges": []any{"SELECT"}}),
+			wantErr:    `invalid privilege type SELECT for function`,
+		},
+		{
+			name:       "the creation of a grant on a table which does not exist",
+			create:     true,
+			attributes: testMissingGrant(map[string]any{"object_type": "table", "objects": []any{"gone_t", "ok_t"}, "privileges": []any{"SELECT"}}),
+			wantErr:    `^pq: relation "test_missing_schema.gone_t" does not exist`,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			dbExecute(t, dsn, "CREATE SCHEMA test_missing_schema")
+			defer dbExecute(t, dsn, "DROP SCHEMA IF EXISTS test_missing_schema CASCADE")
+			dbExecute(t, dsn, "CREATE TABLE test_missing_schema.ok_t (a int)")
+			dbExecute(t, dsn, "GRANT INSERT ON test_missing_schema.ok_t TO test_missing_role")
+			dbExecute(t, dsn, "CREATE FUNCTION test_missing_schema.ok_f(integer) RETURNS int LANGUAGE sql AS 'SELECT 1'")
+
+			d := schema.TestResourceDataRaw(t, resourcePostgreSQLGrant().Schema, c.attributes)
+			d.SetId(generateGrantID(d))
+			var err error
+			if c.create {
+				err = resourcePostgreSQLGrantCreate(conn, d)
+			} else {
+				err = resourcePostgreSQLGrantDelete(conn, d)
+			}
+			if err == nil || !regexp.MustCompile(c.wantErr).MatchString(err.Error()) {
+				t.Fatalf("the error is %v, expected one which matches %s", err, c.wantErr)
+			}
+			// The transaction was rolled back: the privileges are the ones from before
+			if err := testCheckRoleACL(t, "test_missing_role", "table", "INSERT", "test_missing_schema.ok_t")(nil); err != nil {
+				t.Error(err)
+			}
+		})
+	}
 }
