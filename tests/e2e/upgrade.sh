@@ -166,6 +166,12 @@ for from in $UPGRADE_FROM; do
     grep -E "^Apply complete" "$WORK/apply.txt"
     expect_no_change "the plan is still empty after an apply of the new provider"
 
+    # The same timeouts written with a unit outside of Terraform (PostgreSQL keeps them as they
+    # are written): they are read in milliseconds, they are no change
+    sql postgres "ALTER ROLE upg_app SET statement_timeout = '30s'"
+    sql postgres "ALTER ROLE upg_app SET idle_in_transaction_session_timeout = '1min'"
+    expect_no_change "the timeouts written with a unit are read in milliseconds"
+
     tf destroy -input=false -no-color -auto-approve > "$WORK/destroy.txt" 2>&1 || { cat "$WORK/destroy.txt"; exit 1; }
     grep -E "^Destroy complete" "$WORK/destroy.txt"
     left=$(count_managed)

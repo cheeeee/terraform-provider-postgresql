@@ -70,6 +70,10 @@ resource "postgresql_role" "reader" {
   name    = "upg_reader"
   login   = true
   inherit = false
+
+  # 0, like no value: the role has no setting of its own, with every version
+  statement_timeout                   = 0
+  idle_in_transaction_session_timeout = 0
 }
 
 # (the member is created by upgrade.sh: a postgresql_role would report this membership

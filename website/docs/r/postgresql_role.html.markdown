@@ -179,7 +179,14 @@ resource "postgresql_role" "app_user" {
   an implicit
   [`DROP OWNED`](https://www.postgresql.org/docs/current/static/sql-drop-owned.html)).
 
-* `statement_timeout` - (Optional) Defines [`statement_timeout`](https://www.postgresql.org/docs/current/runtime-config-client.html#RUNTIME-CONFIG-CLIENT-STATEMENT) setting for this role which allows to abort any statement that takes more than the specified amount of time.
+* `statement_timeout` - (Optional) Defines [`statement_timeout`](https://www.postgresql.org/docs/current/runtime-config-client.html#RUNTIME-CONFIG-CLIENT-STATEMENT) setting for this role which allows to abort any statement that takes more than the specified amount of time, in milliseconds.
+  `0`, like no value, means that the role has no setting of its own (`ALTER ROLE ... RESET`):
+  the one of the database or of the server applies. See [Statement and idle timeouts](#statement-and-idle-timeouts) below.
+
+* `idle_in_transaction_session_timeout` - (Optional) Defines [`idle_in_transaction_session_timeout`](https://www.postgresql.org/docs/current/runtime-config-client.html#GUC-IDLE-IN-TRANSACTION-SESSION-TIMEOUT)
+  setting for this role which terminates any session with an open transaction that has been idle for longer
+  than the specified amount of time, in milliseconds. `0`, like no value, means that the role has no setting
+  of its own. See [Statement and idle timeouts](#statement-and-idle-timeouts) below.
 
 * `assume_role` - (Optional) Defines the role to switch to at login via [`SET ROLE`](https://www.postgresql.org/docs/current/sql-set-role.html).
 
@@ -283,6 +290,21 @@ of the role in this database uses `64MB` in the example above and `16MB` in the 
   no `database_parameters` block at all, the existing settings are left untouched.
 
 * `terraform import` reads the parameters of all the databases in which the role has some.
+
+## Statement and idle timeouts
+
+* A value which is set outside of Terraform, with a unit or not (e.g.:
+  `ALTER ROLE app SET statement_timeout = '2min'`), is read in milliseconds the way
+  PostgreSQL reads it: `2min` is `120000`, `1.5s` is `1500`, `500us` is `0`. The same value
+  written another way is not a change: PostgreSQL keeps it as it is written.
+
+* This provider does not set PostgreSQL's `0` (no timeout) for a role: in the provider, `0`
+  means that the role has no setting of its own, like no value, as it always has. The SDK the
+  provider is built with has no null for a number, so telling `0` from no value would need
+  another value for "no setting", which would change existing roles on an upgrade of the
+  provider. A setting of `0` made outside of Terraform is read as `0`, it is not a change either.
+  To have practically no timeout for a role when the database or the server has one, set the
+  largest value, `2147483647` (about 24.8 days).
 
 ## Import Example
 

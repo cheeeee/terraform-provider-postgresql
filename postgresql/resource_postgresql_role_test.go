@@ -2173,6 +2173,146 @@ resource "postgresql_role" "set_role" {
 	})
 }
 
+// A timeout which is set outside of Terraform is stored by PostgreSQL as it is written (with a
+// unit, a fraction, spaces): it is read in milliseconds, also by an import, and the same value
+// written another way is no change. 0, like no value, is no setting of the role: PostgreSQL's 0
+// which is set outside of Terraform reads as 0, and is no change either.
+func TestAccPostgresqlRole_TimeoutUnits(t *testing.T) {
+	config := getTestConfig(t)
+	dsn := config.connStr("postgres")
+
+	roleConfig := func(statementTimeout, idleTimeout string) string {
+		var settings string
+		if statementTimeout != "" {
+			settings += "\n  statement_timeout = " + statementTimeout
+		}
+		if idleTimeout != "" {
+			settings += "\n  idle_in_transaction_session_timeout = " + idleTimeout
+		}
+		return fmt.Sprintf(`
+resource "postgresql_role" "timeout_role" {
+  name = "timeout_role"%s
+}
+`, settings)
+	}
+	setOutside := func(statementTimeout, idleTimeout string) func() {
+		return func() {
+			dbExecute(t, dsn, fmt.Sprintf("ALTER ROLE timeout_role SET statement_timeout = '%s'", statementTimeout))
+			dbExecute(t, dsn, fmt.Sprintf("ALTER ROLE timeout_role SET idle_in_transaction_session_timeout = '%s'", idleTimeout))
+		}
+	}
+	check := func(statementTimeout, idleTimeout string, rolconfig ...string) resource.TestCheckFunc {
+		return resource.ComposeTestCheckFunc(
+			resource.TestCheckResourceAttr("postgresql_role.timeout_role", "statement_timeout", statementTimeout),
+			resource.TestCheckResourceAttr("postgresql_role.timeout_role", "idle_in_transaction_session_timeout", idleTimeout),
+			testAccCheckConfigParameters(testRoleConfigQuery, "timeout_role", rolconfig),
+		)
+	}
+
+	resource.Test(t, resource.TestCase{
+		PreCheck: func() {
+			testAccPreCheck(t)
+			testCheckCompatibleVersion(t, featurePrivileges)
+			dbExecute(t, dsn, "DROP ROLE IF EXISTS timeout_imported")
+			t.Cleanup(func() { dbExecute(t, dsn, "DROP ROLE IF EXISTS timeout_imported") })
+		},
+		Providers:    testAccProviders,
+		CheckDestroy: testAccCheckPostgresqlRoleDestroy,
+		Steps: []resource.TestStep{
+			{
+				Config: roleConfig("120000", "3600000"),
+				Check:  check("120000", "3600000", "statement_timeout=120000", "idle_in_transaction_session_timeout=3600000"),
+			},
+			// the same values with a unit: nothing is changed, PostgreSQL keeps them as they are written
+			{
+				PreConfig: setOutside("2min", "1h"),
+				Config:    roleConfig("120000", "3600000"),
+				Check:     check("120000", "3600000", "statement_timeout=2min", "idle_in_transaction_session_timeout=1h"),
+			},
+			{
+				PreConfig: setOutside("120 s", "60 min"),
+				Config:    roleConfig("120000", "3600000"),
+				Check:     check("120000", "3600000", "statement_timeout=120 s", "idle_in_transaction_session_timeout=60 min"),
+			},
+			// other values: a change
+			{
+				PreConfig:          setOutside("1.5min", "0.5h"),
+				Config:             roleConfig("120000", "3600000"),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+			},
+			{
+				Config: roleConfig("90000", "1800000"),
+				Check:  check("90000", "1800000", "statement_timeout=1.5min", "idle_in_transaction_session_timeout=0.5h"),
+			},
+			{
+				PreConfig: setOutside("5000us", "500ms"),
+				Config:    roleConfig("5", "500"),
+				Check:     check("5", "500", "statement_timeout=5000us", "idle_in_transaction_session_timeout=500ms"),
+			},
+			{
+				ResourceName:      "postgresql_role.timeout_role",
+				ImportState:       true,
+				ImportStateVerify: true,
+			},
+			// removed: the settings are reset
+			{
+				Config: roleConfig("", ""),
+				Check:  check("0", "0"),
+			},
+			// PostgreSQL's 0 set outside of Terraform is read as 0: no change, with no value or with 0
+			{
+				PreConfig: setOutside("0", "0ms"),
+				Config:    roleConfig("", ""),
+				Check:     check("0", "0", "statement_timeout=0", "idle_in_transaction_session_timeout=0ms"),
+			},
+			{
+				Config:   roleConfig("0", "0"),
+				PlanOnly: true,
+			},
+			// from 0 to a value, and from a value to 0: 0 resets the settings
+			{
+				Config: roleConfig("30000", "60000"),
+				Check:  check("30000", "60000", "statement_timeout=30000", "idle_in_transaction_session_timeout=60000"),
+			},
+			{
+				Config: roleConfig("0", "0"),
+				Check:  check("0", "0"),
+			},
+			// a role which is created outside of Terraform with timeouts in units is imported
+			{
+				PreConfig: func() {
+					dbExecute(t, dsn, "CREATE ROLE timeout_imported")
+					dbExecute(t, dsn, "ALTER ROLE timeout_imported SET statement_timeout = '12s'")
+					dbExecute(t, dsn, "ALTER ROLE timeout_imported SET idle_in_transaction_session_timeout = '1d'")
+				},
+				Config: roleConfig("0", "0") + `
+resource "postgresql_role" "timeout_imported" {
+  name = "timeout_imported"
+}
+`,
+				ResourceName:  "postgresql_role.timeout_imported",
+				ImportState:   true,
+				ImportStateId: "timeout_imported",
+				ImportStateCheck: func(states []*terraform.InstanceState) error {
+					if len(states) != 1 {
+						return fmt.Errorf("expected one imported role, got %d", len(states))
+					}
+					for attr, expected := range map[string]string{
+						"statement_timeout":                   "12000",
+						"idle_in_transaction_session_timeout": "86400000",
+					} {
+						if actual := states[0].Attributes[attr]; actual != expected {
+							return fmt.Errorf("%s of the imported role: expected %s, got %q", attr, expected, actual)
+						}
+					}
+					return nil
+				},
+			},
+		},
+	})
+}
+
 // Test the rename of a role: what the role has is kept.
 func TestAccPostgresqlRole_Rename(t *testing.T) {
 	roleConfig := func(name string) string {
@@ -2455,6 +2595,162 @@ func TestHashRoleDatabaseParameters(t *testing.T) {
 	for _, c := range different {
 		if hashRoleDatabaseParameters(c[0]) == hashRoleDatabaseParameters(c[1]) {
 			t.Errorf("%v and %v have to be different blocks", c[0], c[1])
+		}
+	}
+}
+
+// A timeout is read the way PostgreSQL reads it (parse_int in guc.c): rolconfig has it as it was
+// written, e.g. with ALTER ROLE ... SET statement_timeout = '2min'.
+func TestParseMillisecondsSetting(t *testing.T) {
+	valid := map[string]int{
+		// what the provider writes, and the units
+		"0": 0, "30000": 30000, "12s": 12000, "5s": 5000, "2min": 120000, "1h": 3600000, "1d": 86400000,
+		"500ms": 500, "100ms": 100, "1000us": 1,
+		// spaces before the number, between the number and the unit, after the unit
+		" 5s": 5000, "5 s": 5000, "5s ": 5000, "\t5\tmin\n": 300000,
+		// a fraction is rounded to the next smaller unit, then to an integer, ties to even
+		"1.5s": 1500, "1.5min": 90000, "0.5h": 1800000, "1.0001s": 1000, "0.002h": 0, "0.0015s": 2,
+		"2.5": 2, "3.5": 4, "0.5": 0, "1.5ms": 2, "2.5ms": 2, "1500us": 2, "500us": 0, "501us": 1,
+		".5s": 500, "1.": 1,
+		// the integer of strtol: octal, hexadecimal, binary (glibc 2.38 and later)
+		"010": 8, "00": 0, "007s": 7000, "0x10": 16, "0X1F": 31, "0x10ms": 16,
+		"0b1010": 10, "0B11ms": 3, "0b1s": 1000,
+		// the number of strtod: an exponent, a hexadecimal fraction, an integer which overflows a long
+		"1e3": 1000, "1E3ms": 1000, "1.5e3": 1500, "2e-3s": 2, "0x1.8": 2, "0x1.8s": 1500,
+		"100000000000000000000e-15": 100000,
+		// signs
+		"+5s": 5000, "-0": 0, "-0.4": 0,
+		// the largest values
+		"2147483647": 2147483647, "2147483647ms": 2147483647, "2147483647000us": 2147483647,
+		"2147483647.4": 2147483647, "2147483s": 2147483000, "35791min": 2147460000, "596h": 2145600000,
+		"24d": 2073600000,
+	}
+	for value, expected := range valid {
+		actual, err := parseMillisecondsSetting(value)
+		if err != nil {
+			t.Errorf("%q: %v", value, err)
+		} else if actual != expected {
+			t.Errorf("%q: expected %d, got %d", value, expected, actual)
+		}
+	}
+
+	invalid := []string{
+		"", " ", "abc", "ms", "inf", "NaN", "1,5s", "-.5",
+		// the units are case sensitive, have at most 3 characters and nothing after them
+		"5S", "5MS", "5Min", "5H", "5mins", "5sec", "5 seconds", "5ms5", "5 s x", "1e", "1e+",
+		// not an octal digit, "0x" without a hexadecimal digit, "0b" without a binary digit,
+		// a binary fraction (strtod reads the 0 before the b)
+		"08", "09.5", "0x", "0b", "0b2", "0b1.5",
+		// out of range: negative, above INT_MAX milliseconds, out of a double
+		"-1", "-0.6", "2147483648", "2147483647.5", "2147484s", "35792min", "597h", "25d",
+		"99999999999999999999", "1e400",
+		// 24.855 days are rounded to 597 hours first
+		"24.855d",
+	}
+	for _, value := range invalid {
+		if actual, err := parseMillisecondsSetting(value); err == nil {
+			t.Errorf("%q is accepted: %d", value, actual)
+		}
+	}
+}
+
+func TestReadRoleTimeout(t *testing.T) {
+	read := func(setting string, config ...string) int {
+		t.Helper()
+		ms, err := readRoleTimeout(pq.StringArray(config), setting)
+		if err != nil {
+			t.Fatalf("%v: %v", config, err)
+		}
+		return ms
+	}
+	if ms := read(roleStatementTimeoutAttr); ms != 0 {
+		t.Errorf("a role without settings: expected 0, got %d", ms)
+	}
+	config := []string{`search_path=a, "b"`, "statement_timeout=12s", "idle_in_transaction_session_timeout=1h", "work_mem=4MB"}
+	if ms := read(roleStatementTimeoutAttr, config...); ms != 12000 {
+		t.Errorf("statement_timeout=12s: expected 12000, got %d", ms)
+	}
+	if ms := read(roleIdleInTransactionSessionTimeoutAttr, config...); ms != 3600000 {
+		t.Errorf("idle_in_transaction_session_timeout=1h: expected 3600000, got %d", ms)
+	}
+	// a custom setting whose name starts with the name of the setting is another setting
+	if ms := read(roleStatementTimeoutAttr, "statement_timeout.custom=abc", "statement_timeout=5s"); ms != 5000 {
+		t.Errorf("statement_timeout=5s after statement_timeout.custom: expected 5000, got %d", ms)
+	}
+	if ms := read(roleStatementTimeoutAttr, "statement_timeout.custom=abc"); ms != 0 {
+		t.Errorf("only statement_timeout.custom: expected 0, got %d", ms)
+	}
+
+	// the error names the setting which cannot be read
+	_, err := readRoleTimeout(pq.StringArray{"statement_timeout=5s", "idle_in_transaction_session_timeout=5 parsecs"}, roleIdleInTransactionSessionTimeoutAttr)
+	if err == nil || !strings.Contains(err.Error(), "error reading idle_in_transaction_session_timeout") || !strings.Contains(err.Error(), `"5 parsecs"`) {
+		t.Errorf("unexpected error: %v", err)
+	}
+}
+
+// 0 is no setting of the role, like no value: SDKv2 has no null for an integer, a role without the
+// setting is read as 0 and a change between no value and 0 is not planned. A state of 0 (written by
+// any version of the provider, or read from a role whose setting is 0) plans nothing without the
+// attribute, so an upgrade of the provider plans nothing, even with -refresh=false.
+func TestRoleTimeoutZeroIsNoSetting(t *testing.T) {
+	r := resourcePostgreSQLRole()
+	state := func(timeout any) *terraform.InstanceState {
+		d := schema.TestResourceDataRaw(t, r.Schema, map[string]any{"name": "r"})
+		d.SetId("r")
+		for _, attr := range []string{roleStatementTimeoutAttr, roleIdleInTransactionSessionTimeoutAttr} {
+			if err := d.Set(attr, timeout); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return d.State()
+	}
+	diff := func(state *terraform.InstanceState, timeout any) map[string]*terraform.ResourceAttrDiff {
+		t.Helper()
+		config := map[string]any{"name": "r"}
+		if timeout != nil {
+			config[roleStatementTimeoutAttr] = timeout
+			config[roleIdleInTransactionSessionTimeoutAttr] = timeout
+		}
+		d, err := r.Diff(context.Background(), state, terraform.NewResourceConfigRaw(config), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d == nil {
+			return nil
+		}
+		return d.Attributes
+	}
+
+	// no null in the state: Read stores 0 for a role without the setting
+	if v, ok := state(nil).Attributes[roleStatementTimeoutAttr]; !ok || v != "0" {
+		t.Errorf("a null timeout is stored as %q (present: %v), expected 0", v, ok)
+	}
+
+	for _, c := range []struct {
+		name      string
+		state     any
+		config    any
+		changed   bool
+		newRemove bool
+	}{
+		{name: "0 in the state, no value", state: 0, config: nil},
+		{name: "0 in the state, 0", state: 0, config: 0},
+		{name: "a value in the state, the same value", state: 120000, config: 120000},
+		{name: "a value in the state, no value", state: 30000, config: nil, changed: true, newRemove: true},
+		{name: "a value in the state, 0", state: 30000, config: 0, changed: true},
+		{name: "0 in the state, a value", state: 0, config: 30000, changed: true},
+	} {
+		attrs := diff(state(c.state), c.config)
+		for _, attr := range []string{roleStatementTimeoutAttr, roleIdleInTransactionSessionTimeoutAttr} {
+			change := attrs[attr]
+			switch {
+			case !c.changed && change != nil:
+				t.Errorf("%s: %s is changed: %+v", c.name, attr, change)
+			case c.changed && change == nil:
+				t.Errorf("%s: %s is not changed", c.name, attr)
+			case c.changed && change.NewRemoved != c.newRemove:
+				t.Errorf("%s: %s: expected NewRemoved = %v: %+v", c.name, attr, c.newRemove, change)
+			}
 		}
 	}
 }
