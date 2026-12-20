@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
@@ -662,24 +663,61 @@ func getRoleOID(db QueryAble, role string) (uint32, error) {
 	return oid, nil
 }
 
-// Lock a role and all his members to avoid concurrent updates on some resources
+// Lock a role and all his members to avoid concurrent updates on some resources.
+//
+// Two transactions lock some of the same roles when one role is a member of the other, or when
+// the two roles have a member in common. Each one waits for a lock while it holds the previous
+// ones: if they took them in different orders, each one could hold a lock the other one waits
+// for, and PostgreSQL would abort one of them ("deadlock detected"). All the locks are taken in
+// the ascending order of the OIDs, the one of the role among those of its members.
 func pgLockRole(txn *sql.Tx, role string) error {
 	// Disable statement timeout for this connection otherwise the lock could fail
 	if _, err := txn.Exec("SET statement_timeout = 0"); err != nil {
 		return fmt.Errorf("could not disable statement_timeout: %w", err)
 	}
-	if _, err := txn.Exec("SELECT pg_advisory_xact_lock(oid::bigint) FROM pg_roles WHERE rolname = $1", role); err != nil {
-		return fmt.Errorf("could not get advisory lock for role %s: %w", role, err)
+
+	rows, err := txn.Query(
+		"SELECT oid FROM pg_roles WHERE rolname = $1 "+
+			"UNION ALL SELECT member FROM pg_auth_members JOIN pg_roles ON roleid = pg_roles.oid WHERE rolname = $1",
+		role,
+	)
+	if err != nil {
+		return fmt.Errorf("could not get the members of role %s: %w", role, err)
+	}
+	defer func() { _ = rows.Close() }()
+	var oids []uint32
+	for rows.Next() {
+		var oid uint32
+		if err := rows.Scan(&oid); err != nil {
+			return fmt.Errorf("could not get the members of role %s: %w", role, err)
+		}
+		oids = append(oids, oid)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("could not get the members of role %s: %w", role, err)
 	}
 
-	if _, err := txn.Exec(
-		"SELECT pg_advisory_xact_lock(member::bigint) FROM pg_auth_members JOIN pg_roles ON roleid = pg_roles.oid WHERE rolname = $1",
-		role,
-	); err != nil {
-		return fmt.Errorf("could not get advisory lock for members of role %s: %w", role, err)
+	// A role which does not exist (e.g.: public) has nothing to lock.
+	if locks := advisoryXactLocks(oids); locks != "" {
+		if _, err := txn.Exec(locks); err != nil {
+			return fmt.Errorf("could not get advisory lock for role %s and its members: %w", role, err)
+		}
 	}
 
 	return nil
+}
+
+// advisoryXactLocks returns the statements which take the transaction advisory locks of the
+// keys, in their ascending order and once each. There is one statement per lock: the order in
+// which a single statement calls pg_advisory_xact_lock for its rows is the one of its plan,
+// whereas the statements of a query are executed one after the other. They are sent together,
+// in one round trip.
+func advisoryXactLocks(keys []uint32) string {
+	var locks strings.Builder
+	for _, key := range slices.Compact(slices.Sorted(slices.Values(keys))) {
+		fmt.Fprintf(&locks, "SELECT pg_advisory_xact_lock(%d);", key)
+	}
+	return locks.String()
 }
 
 // Lock a database and all his members to avoid concurrent updates on some resources
