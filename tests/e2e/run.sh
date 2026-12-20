@@ -225,6 +225,11 @@ expect_as "the sessions of the database are audited" 'ddl, write' e2e_orders_rw 
 expect_as "the role with its own setting is not audited" 'none' e2e_orders_noaudit noaudit-password e2e_orders "SHOW pgaudit.log"
 expect_as "the extension is available" 't' e2e_orders_rw rw-password e2e_orders "SELECT length(gen_random_bytes(4)) = 4"
 expect_sql "the other roles of the server cannot connect to the database" 'f' "SELECT has_database_privilege('public', 'e2e_orders', 'CONNECT')"
+# A user who is not a superuser changes the privileges of the database as a member of its owner:
+# otherwise PostgreSQL only warns that no privileges were granted (cyrilgdn/terraform-provider-postgresql#681)
+expect_sql "the roles of the module are granted CONNECT on the database by its owner" \
+    'e2e_orders_noaudit=CONNECT/e2e_orders_owner, e2e_orders_ro=CONNECT/e2e_orders_owner, e2e_orders_rw=CONNECT/e2e_orders_owner' \
+    "SELECT string_agg(pg_get_userbyid(a.grantee) || '=' || a.privilege_type || '/' || pg_get_userbyid(a.grantor), ', ' ORDER BY pg_get_userbyid(a.grantee) COLLATE \"C\") FROM pg_database d, aclexplode(d.datacl) AS a WHERE d.datname = 'e2e_orders' AND a.grantee <> d.datdba"
 
 echo
 echo "## A read-only role is added to the database which is already used, then removed"
