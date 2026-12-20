@@ -198,9 +198,10 @@ func testAccCheckPostgresqlReplicationSlotDestroy(s *terraform.State) error {
 			continue
 		}
 
-		database, ok := rs.Primary.Attributes[extDatabaseAttr]
-		if !ok {
-			return fmt.Errorf("No Attribute for database is set")
+		database := rs.Primary.Attributes["database"]
+		name := rs.Primary.Attributes["name"]
+		if database == "" || name == "" {
+			return fmt.Errorf("missing database or slot name for %s", rs.Primary.ID)
 		}
 		txn, err := startTransaction(client, database)
 		if err != nil {
@@ -208,7 +209,7 @@ func testAccCheckPostgresqlReplicationSlotDestroy(s *terraform.State) error {
 		}
 		defer deferredRollback(txn)
 
-		exists, err := checkReplicationSlotExists(txn, getReplicationSlotNameFromID(rs.Primary.ID))
+		exists, err := checkReplicationSlotExists(txn, name)
 
 		if err != nil {
 			return fmt.Errorf("error checking replication slot %s", err)
